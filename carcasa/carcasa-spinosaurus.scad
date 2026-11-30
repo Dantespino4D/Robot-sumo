@@ -11,7 +11,11 @@ largo_pcb_sup = 84;
 
 largo_bat = 46;
 ancho_bat = 16.1;
-espacio_cables = 10;
+holgura_bat_largo = 0.6;
+alto_tope_bat = 2;
+esquina_l = 18;
+orif_ext_x = 5;
+ext_idc = 12;
 
 orificio = 4;
 
@@ -97,8 +101,8 @@ capacitorAltura(0, 0, pcb1_z + grosor_pcb / 2 + 11 / 2);
 //piezas a imprimir
 base(ancho, largo_inferior, 0, 0, z_base);
 baseIntermedia(ancho_base_sup, largo_base_sup, 0, 0, z_inter);
-baseSuperior(ancho_base_sup, largo_base_sup, 0, 0, z_base_sup);
-if (fijos)
+//baseSuperior(ancho_base_sup, largo_base_sup, 0, 0, z_base_sup);
+/*if (fijos)
 	tapa_fija_completa();
 else
 	tapa(ancho_base_sup, largo_base_sup, 0, 0, z_base_sup);
@@ -110,7 +114,7 @@ for (j = [0 : len(soportes) - 1]) {
 	}
 	if (j == idx_ada) ada_placa_colocada(soportes[j]);
 	else tof_colocado(soportes[j]);
-}
+}*/
 seguro(0, largo_inferior/2, z_seguro, 180);
 seguro(0, largo_inferior/2, z_seguro, 0);
 
@@ -141,7 +145,7 @@ ancho_tcrt = 5.95;
 cols_x_tcrt = [8, 76];
 filas_y_tcrt = [3.5, 60.5];
 
-module base(ancho, largo, x, y, z) {
+module base(ancho, largo, x, y, z, rampa = "ras") {
 	union() {
 		difference() {
 	    	translate([x, y, z])
@@ -177,8 +181,10 @@ module base(ancho, largo, x, y, z) {
 
 		y_borde_rampa = largo/2 + holgura + pared;
 		ancho_rampa = ancho + 2 * (holgura + pared_x);
-		for (s = [1, -1]) rampa_al_ras(ancho_rampa, s * y_borde_rampa, s);
-//		for (s = [1, -1]) rampa_elevada(ancho_rampa, s * y_borde_rampa, s);
+		if (rampa == "elevada")
+			for (s = [1, -1]) rampa_elevada(ancho_rampa, s * y_borde_rampa, s);
+		else
+			for (s = [1, -1]) rampa_al_ras(ancho_rampa, s * y_borde_rampa, s);
 	}
 }
 
@@ -201,15 +207,18 @@ module baseIntermedia(ancho, largo, x, y, z) {
 					cube([ancho - pared_x*2, largo - pared*2, alto_bat + holgura], center=true);
 
 				translate([IDC_box_x, IDC_box_y, -alto_total_inter/2 + grosor/2])
-					cube([IDC_box_ancho, IDC_box_largo, grosor + 1], center=true);
+					cube([IDC_box_ancho + 2 * ext_idc, IDC_box_largo, grosor + 1], center=true);
 
 				translate([0, -largo/2 + holgura, -alto_total_inter/2 + grosor/2])
 					cube([ancho_pilar + holgura, grosor_pilar_en_base, alto_corte_pilar], center=true);
 
 				translate([0, largo/2 - holgura, -alto_total_inter/2 + grosor/2])
 					cube([ancho_pilar + holgura, grosor_pilar_en_base, alto_corte_pilar], center=true);
-				translate([0,-27,0])
-					cylinder(h=largo_bat*2, r=orificio, center = true);
+				translate([0, -27, 0])
+					hull()
+						for (sx = [-1, 1])
+							translate([sx * orif_ext_x, 0, 0])
+								cylinder(h=alto_total_inter + 2, r=orificio, center=true);
 
 				for (i = muescasIx) {
 					translate([i, (largo/2 - pared/2), z_muesca])
@@ -354,25 +363,30 @@ module motor(x, y, z) {
 }
 
 module bateria(x, y, z, a) {
-	largo_cavidad = largo_bat + holgura;
-	y_cav_neg = -largo_cavidad/2 - espacio_cables;
-	y_cav_pos = largo_cavidad/2;
-	centro_y_ext = (y_cav_neg + y_cav_pos)/2;
-	largo_ext = y_cav_pos - y_cav_neg + 2*pared_bat;
+	y_far = -(largo_bat + holgura_bat_largo)/2;
+	y_near = y_far + largo_bat + holgura_bat_largo;
+	y_ext_near = y_near + pared_bat;
 
 	rotate([0, 0, a])
 		translate([x, y, z])
 			union() {
 				difference() {
-					translate([0, centro_y_ext, 0])
-						cube([ancho_bat + pared_bat*2, largo_ext, alto_bat], center=true);
+					translate([0, (y_far - pared_bat + y_ext_near)/2, 0])
+						cube([ancho_bat + pared_bat*2, y_ext_near - y_far + pared_bat, alto_bat], center=true);
 
-					translate([0, (y_cav_neg + y_cav_pos + pared_bat + 1)/2, 0])
-						cube([ancho_bat + holgura, largo_cavidad + espacio_cables + pared_bat + 1, alto_bat + holgura], center=true);
-					translate([0,0,0])
-						rotate([90,0,0])
-							cylinder(h=largo_bat*2, r=orificio, center = true);
+					translate([0, (y_far + y_ext_near + 1)/2, 0])
+						cube([ancho_bat + holgura, y_ext_near + 1 - y_far, alto_bat + holgura], center=true);
+
+					translate([0, (y_far - pared_bat - 1 + y_far + 0.01)/2, 0])
+						cube([ancho_bat + holgura, y_far + 0.01 - (y_far - pared_bat - 1), alto_bat + 2], center=true);
+
+					translate([-(ancho_bat/2 + pared_bat/2), y_far - pared_bat - 1 + esquina_l/2, 0])
+						cube([pared_bat + 0.4, esquina_l, alto_bat + holgura], center=true);
+
 				}
+				translate([(ancho_bat + holgura)/4, y_far - pared_bat/2, (-alto_bat/2 + alto_tope_bat/2)])
+					cube([(ancho_bat + holgura)/2, pared_bat, alto_tope_bat], center=true);
+
 				translate([ancho_bat/2 + pared_bat/2, 0, grosor/2 + muesca/2 + grosor/2 - holgura])
 					cube([pared_bat, muesca, grosor], center=true);
 			}
@@ -405,7 +419,7 @@ hol_d = 0.08;
 hol_plano = 0.03;
 c_plano = A_eje - d_eje / 2 + hol_plano;
 
-largo_eje = 10;
+largo_eje = 8.1;
 offset_neumatico = 1.9;
 largo_cubo = largo_eje;
 d_cubo = 8;
