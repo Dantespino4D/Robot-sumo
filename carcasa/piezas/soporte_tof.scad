@@ -76,16 +76,14 @@ caja_holgura_x = 0.15;
 caja_chaflan = 2;
 caja_entrada = 0.8;
 caja_entrada_alto = 1.2;
-caja_cables_x = 6;
-caja_cables_z = 5;
 caja_ventana_ancho = 10;
+caja_cable_entrada_x = 8;
+caja_cable_entrada_z = 3.5;
 
-module caja_soporte(fijo, cx, y0, y1, z_top, v_x0, v_x1, v_z0, v_z1, c_x) {
+module caja_soporte(fijo, cx, y0, y1, z_top, v_x0, v_x1, v_z0, v_z1) {
 	w = caja_pared;
 	wl = caja_pared_lado;
-	z_ini = fijo ? -0.1 : 0;
-	ya = min(-0.5, y0 - w - 0.1);
-	yb2 = max(0.3, y0 + 0.3);
+	z_ini = fijo ? -0.5 : -0.1;
 
 	difference() {
 		union() {
@@ -109,12 +107,8 @@ module caja_soporte(fijo, cx, y0, y1, z_top, v_x0, v_x1, v_z0, v_z1, c_x) {
 					polygon([[sx * 0.5, 0.5], [-sx * (caja_chaflan + 0.5), 0.5], [sx * 0.5, -(caja_chaflan + 0.5)]]);
 		translate([v_x0, y1 - 0.1, v_z0])
 			cube([v_x1 - v_x0, w + 0.2, v_z1 - v_z0]);
-		translate([-c_x, y0 - w - 0.1, base_s])
-			cube([2 * c_x, w + 0.2, caja_cables_z]);
-		translate([-c_x, ya, base_s - 0.8])
-			cube([2 * c_x, yb2 - ya, 1]);
-		translate([0, 0, -boss_h - 1])
-			cylinder(d=cable_d, h=boss_h + base_s + 2, $fn=32);
+		translate([-caja_cable_entrada_x / 2, y1 - 0.1, -0.1])
+			cube([caja_cable_entrada_x, w + 0.4, caja_cable_entrada_z + 0.1]);
 	}
 }
 
@@ -124,7 +118,7 @@ module soporte_tof(fijo = false) {
 	zc = base_s + tof_ancho / 2;
 	caja_soporte(fijo, cx, -T / 2, T / 2, base_s + tof_ancho,
 		-0.5 - caja_ventana_ancho / 2, -0.5 + caja_ventana_ancho / 2,
-		zc - 4.5, zc + 4.5, caja_cables_x);
+		zc - 4.5, zc + 4.5);
 }
 
 module soporte_colocado(s, fijo = false) {

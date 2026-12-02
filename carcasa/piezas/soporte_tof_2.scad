@@ -47,14 +47,13 @@ module ada_en_pie() {
 
 ada_ranura = 4.6;
 ada_ventana_alto = 10;
-ada_cables_x = 7;
 
 module soporte_ada(fijo = false) {
 	y0 = ada_y_placa() - 0.05;
 	zc = base_s + ada_chip_z;
 	caja_soporte(fijo, ada_largo / 2 + caja_holgura_x, y0, y0 + ada_ranura, base_s + ada_alto,
 		ada_chip_x - caja_ventana_ancho / 2, ada_chip_x + caja_ventana_ancho / 2,
-		zc - ada_ventana_alto / 2, zc + ada_ventana_alto / 2, ada_cables_x);
+		zc - ada_ventana_alto / 2, zc + ada_ventana_alto / 2);
 }
 
 module ada_colocado(s, fijo = false) {

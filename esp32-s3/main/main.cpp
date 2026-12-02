@@ -269,7 +269,7 @@ void begin() {
 
 
   	pwm_rgb();
-  	rgb(1023, 800);
+  	rgb(0, 500);
 }
 
 //inicializacion del hardware

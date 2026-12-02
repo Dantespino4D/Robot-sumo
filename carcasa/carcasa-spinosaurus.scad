@@ -21,7 +21,8 @@ orificio = 4;
 
 grosor = 2;
 muesca = 10;
-muescasIx = [-ancho/4, ancho/4];
+// -21 queda entre los ToF -33 y -6; el +21 se corrió a +7 para no chocar con el conector ToF de x=+21
+muescasIx = [-ancho/4, 7];
 
 pared = 1.2;
 pared_x = 0.8;
@@ -101,8 +102,8 @@ capacitorAltura(0, 0, pcb1_z + grosor_pcb / 2 + 11 / 2);
 //piezas a imprimir
 base(ancho, largo_inferior, 0, 0, z_base);
 baseIntermedia(ancho_base_sup, largo_base_sup, 0, 0, z_inter);
-//baseSuperior(ancho_base_sup, largo_base_sup, 0, 0, z_base_sup);
-/*if (fijos)
+baseSuperior(ancho_base_sup, largo_base_sup, 0, 0, z_base_sup);
+if (fijos)
 	tapa_fija_completa();
 else
 	tapa(ancho_base_sup, largo_base_sup, 0, 0, z_base_sup);
@@ -114,7 +115,7 @@ for (j = [0 : len(soportes) - 1]) {
 	}
 	if (j == idx_ada) ada_placa_colocada(soportes[j]);
 	else tof_colocado(soportes[j]);
-}*/
+}
 seguro(0, largo_inferior/2, z_seguro, 180);
 seguro(0, largo_inferior/2, z_seguro, 0);
 
@@ -240,6 +241,26 @@ module baseIntermedia(ancho, largo, x, y, z) {
 		}
 }
 
+// ---- conductos para los cables de los ToF (en la baseSuperior) ----
+// x: columna del conector; y_conn: y local del conector en la baseSuperior; sign: +1 delante / -1 atras
+module conducto_tof_agujero(x, y_conn, sign) {
+	cav_mitad = largo_superior / 2 + holgura;           // cara interior de la pared
+	par_mitad = largo_superior / 2 + holgura + pared;   // cara exterior de la pared
+	translate([x, sign * (cav_mitad + par_mitad) / 2, 0])
+		cube([9.2, pared + 0.4, 7], center=true);
+}
+
+module conducto_tof_fairing(x, y_conn) {
+	par_mitad = largo_superior / 2 + holgura + pared;
+	// sobresale 0.5 mm dentro de la pared para no dejar caras coplanares
+	difference() {
+		translate([x, par_mitad + 2.75, 1.35])
+			cube([12, 6.5, 6.8], center=true);
+		translate([x, par_mitad + 2.15, 1.35])
+			cube([6.6, 5.3, 7.0], center=true);
+	}
+}
+
 module baseSuperior(ancho, largo, x, y, z) {
 	h_total = alto_base_S + 2 * grosor;
 	offset_y = (largo - (largo_superior + 2 * holgura + 2 * pared)) / 2;
@@ -272,6 +293,11 @@ module baseSuperior(ancho, largo, x, y, z) {
 
 					translate([-ancho/2 + pared_x/2, 15.4 - offset_y, (grosor + 1)/2])
 						cube([pared_x + 2, 18, h_total - grosor + 1], center=true);
+
+					for (cx = x_huecos) {
+						conducto_tof_agujero(cx, y_frente - offset_y, 1);
+						conducto_tof_agujero(cx, y_atras - offset_y, -1);
+					}
 				}
 				for (i = muescasIx) {
 					translate([i, largo_superior/2 + pared/2 + holgura, -h_total/2 - grosor/2])
@@ -281,6 +307,8 @@ module baseSuperior(ancho, largo, x, y, z) {
 					translate([i*(ancho/2 - pared_x/2), 0, -h_total/2 - grosor/2])
 						cube([pared_x, muesca - holgura, alto_muesca], center=true);
 				}
+				for (cx = x_huecos)
+					conducto_tof_fairing(cx, y_frente - offset_y);
 			}
 }
 
@@ -336,6 +364,11 @@ module tapa(ancho, largo, x, y, z) {
 						           t[0] - largo_superior/2 + offset_y, 0])
 							cube([10.5, 5.7, grosor + 2], center=true);
 
+					// paso de cables de los ToF traseros: del hueco trasero hacia la caja
+					for (cx = x_huecos)
+						translate([cx, -21.5, 0])
+							cube([6, 4, grosor + 2], center=true);
+
 					translate([74 - largo_pcb_sup/2,
 					           6 - largo_inferior/2, 0])
 						cube([15, 10, grosor + 2], center=true);
@@ -349,6 +382,9 @@ module tapa(ancho, largo, x, y, z) {
 					translate([i*(ancho/2 - pared_x/2), 0, -grosor + 0.1])
 						cube([pared_x, muesca - holgura, grosor], center=true);
 				}
+				// pared trasera: cierra el hueco abierto y protege los cables de los ToF traseros
+				translate([0, -largo/2 + grosor/2, -grosor/2 - h_total/2])
+					cube([ancho, grosor, h_total], center=true);
 			}
 }
 
