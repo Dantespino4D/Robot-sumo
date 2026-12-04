@@ -10,6 +10,7 @@
 #include "GestorI2C.h"
 #include "SensorTof.h"
 #include "Telemetria.h"
+#include "RegistroCombate.h"
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "rgb.h"
@@ -56,6 +57,9 @@ MaquinaEstados *me = nullptr;
 
 // objeto de la telemetria
 Telemetria* tm = nullptr;
+
+// objeto que registra las muestras del combate
+RegistroCombate* reg = nullptr;
 
 //handle de la tarea del robot
 TaskHandle_t th_robot = NULL;
@@ -188,10 +192,21 @@ void musica(void *pvParameters) {
 
 
 void telemetria(void *pvParameters){
+	bool aviso_overflow = false;
 	while(true){
 		//se manda la informacion actual para su procesamiento y analisis
 		tm->actualizar();
-		vTaskDelay(pdMS_TO_TICKS(100));
+		if(reg != nullptr && start){
+			if(!reg->getActivo() && !reg->getOverflow()){
+				reg->iniciar();
+			}
+			reg->muestrear(tm->getDatos());
+			if(reg->getOverflow() && !aviso_overflow){
+				aviso_overflow = true;
+				ESP_LOGW(TAG, "registro lleno: %u muestras", (unsigned)reg->getEscritos());
+			}
+		}
+		vTaskDelay(pdMS_TO_TICKS(20));
 	}
 }
 
@@ -337,6 +352,14 @@ void begin_hardware() {
 	//se inicializa la maquina de estados
     me = new MaquinaEstados(tiempo2, tiempo3, tiempo4, tiempo5, &spi);
 
+	//se reserva una sola vez el buffer de combate en PSRAM
+	reg = new RegistroCombate();
+	if(reg->reservar()){
+		ESP_LOGI(TAG, "registro en PSRAM: %u muestras", (unsigned)reg->getCapacidad());
+	}else{
+		ESP_LOGE(TAG, "no se pudo reservar el registro en PSRAM");
+	}
+
 	//se inicializa el gestor de border
 	GestorBorde gb;
 	gb.begin(me);
@@ -372,6 +395,7 @@ void comunicaciones() {
 // funcion que libera la memoria de los objetos creados
 void limpiar_memoria() {
     if (tm != nullptr) { delete tm; tm = nullptr; }
+    if (reg != nullptr) { delete reg; reg = nullptr; }
     if (me != nullptr) { delete me; me = nullptr; }
     ESP_LOGI(TAG, "Memoria de objetos liberada.");
 }
