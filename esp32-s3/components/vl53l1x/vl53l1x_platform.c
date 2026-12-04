@@ -4,32 +4,22 @@
 #include <stdbool.h>
 #include <string.h>
 
-#include "esp_attr.h"
+#include "esp_log.h"
 #include "freertos/FreeRTOS.h"
-#include "freertos/semphr.h"
 #include "freertos/task.h"
 
 #define VL53L1X_MAX_DISPOSITIVOS 8
 #define VL53L1X_ESPERA_MS 50
 
+static const char* TAG = "vl53l1x";
+
 typedef struct {
     bool en_uso;
     uint8_t addr7;
     i2c_master_dev_handle_t dev;
-    StaticSemaphore_t almacen;
-    SemaphoreHandle_t completado;
 } vl53l1x_entrada_t;
 
 static vl53l1x_entrada_t tabla[VL53L1X_MAX_DISPOSITIVOS];
-
-static bool IRAM_ATTR alTerminar(i2c_master_dev_handle_t dev, const i2c_master_event_data_t *evento, void *arg) {
-    vl53l1x_entrada_t *entrada = (vl53l1x_entrada_t*)arg;
-    BaseType_t despertar = pdFALSE;
-    if (entrada != NULL && entrada->completado != NULL) {
-        xSemaphoreGiveFromISR(entrada->completado, &despertar);
-    }
-    return despertar == pdTRUE;
-}
 
 static vl53l1x_entrada_t* buscar_entrada(uint8_t addr7) {
     for (int i = 0; i < VL53L1X_MAX_DISPOSITIVOS; i++) {
@@ -48,19 +38,13 @@ void vl53l1x_platform_registrar(uint8_t addr7, i2c_master_dev_handle_t dev) {
                 entrada = &tabla[i];
                 entrada->en_uso = true;
                 entrada->addr7 = addr7;
-                entrada->completado = xSemaphoreCreateBinaryStatic(&entrada->almacen);
                 break;
             }
         }
     }
-    if (entrada == NULL || entrada->completado == NULL) {
-        return;
+    if (entrada != NULL) {
+        entrada->dev = dev;
     }
-    entrada->dev = dev;
-    i2c_master_event_callbacks_t callback = {
-        .on_trans_done = alTerminar,
-    };
-    i2c_master_register_event_callbacks(dev, &callback, entrada);
 }
 
 void vl53l1x_platform_limpiar(void) {
@@ -68,15 +52,7 @@ void vl53l1x_platform_limpiar(void) {
         tabla[i].en_uso = false;
         tabla[i].addr7 = 0;
         tabla[i].dev = NULL;
-        tabla[i].completado = NULL;
     }
-}
-
-static uint8_t esperar(vl53l1x_entrada_t *entrada) {
-    if (xSemaphoreTake(entrada->completado, pdMS_TO_TICKS(VL53L1X_ESPERA_MS)) != pdTRUE) {
-        return 255;
-    }
-    return 0;
 }
 
 static uint8_t leer(uint16_t dev, uint16_t reg, uint8_t *buf, size_t len) {
@@ -85,20 +61,17 @@ static uint8_t leer(uint16_t dev, uint16_t reg, uint8_t *buf, size_t len) {
         return 255;
     }
     uint8_t direccion[2] = {(uint8_t)(reg >> 8), (uint8_t)(reg & 0xFF)};
-
-    xSemaphoreTake(entrada->completado, 0);
-    if (i2c_master_transmit(entrada->dev, direccion, sizeof(direccion), 0) != ESP_OK) {
+    esp_err_t err = i2c_master_transmit(entrada->dev, direccion, sizeof(direccion), VL53L1X_ESPERA_MS);
+    if (err != ESP_OK) {
+        ESP_LOGD(TAG, "direccion 0x%04X sin ACK en 0x%02X: %s", reg, entrada->addr7, esp_err_to_name(err));
         return 255;
     }
-    if (esperar(entrada) != 0) {
+    err = i2c_master_receive(entrada->dev, buf, len, VL53L1X_ESPERA_MS);
+    if (err != ESP_OK) {
+        ESP_LOGD(TAG, "lectura 0x%04X fallo en 0x%02X: %s", reg, entrada->addr7, esp_err_to_name(err));
         return 255;
     }
-
-    xSemaphoreTake(entrada->completado, 0);
-    if (i2c_master_receive(entrada->dev, buf, len, 0) != ESP_OK) {
-        return 255;
-    }
-    return esperar(entrada);
+    return 0;
 }
 
 static uint8_t escribir(uint16_t dev, uint16_t reg, const uint8_t *buf, size_t len) {
@@ -110,12 +83,12 @@ static uint8_t escribir(uint16_t dev, uint16_t reg, const uint8_t *buf, size_t l
     datos[0] = (uint8_t)(reg >> 8);
     datos[1] = (uint8_t)(reg & 0xFF);
     memcpy(&datos[2], buf, len);
-    xSemaphoreTake(entrada->completado, 0);
-    esp_err_t err = i2c_master_transmit(entrada->dev, datos, len + 2, 0);
+    esp_err_t err = i2c_master_transmit(entrada->dev, datos, len + 2, VL53L1X_ESPERA_MS);
     if (err != ESP_OK) {
+        ESP_LOGD(TAG, "escritura 0x%04X fallo en 0x%02X: %s", reg, entrada->addr7, esp_err_to_name(err));
         return 255;
     }
-    return esperar(entrada);
+    return 0;
 }
 
 uint8_t VL53L1X_ULP_RdByte(uint16_t dev, uint16_t registerAddr, uint8_t *value) {

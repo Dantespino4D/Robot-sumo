@@ -90,10 +90,6 @@ bool SensorTof::configurar(uint8_t i, bool arrancar){
 	}
 	vl53l1x_platform_registrar(dir[i], dev);
 
-	i2c_master_event_callbacks_t callback = {
-		.on_trans_done = dmaCallback,
-	};
-
 	uint16_t dev8 = (uint16_t)dir[i] << 1;
 	uint8_t config = 0;
 	config |= VL53L1X_ULP_SetInterMeasurementInMs(dev8, 33);
@@ -117,8 +113,6 @@ bool SensorTof::configurar(uint8_t i, bool arrancar){
 		}
 	}
 
-	i2c_master_register_event_callbacks(dev, &callback, NULL);
-
 	if(arrancar){
 		ESP_LOGI(TAG, "ToF #%u listo en 0x%02X", i, dir[i]);
 	}
@@ -133,7 +127,7 @@ bool SensorTof::begin(){
 	//configuracion de los pines xshut
 	gpio_config_t io_conf = {};
 	io_conf.intr_type = GPIO_INTR_DISABLE;
-	io_conf.mode = GPIO_MODE_OUTPUT;
+	io_conf.mode = GPIO_MODE_INPUT_OUTPUT;
 	io_conf.pin_bit_mask = 0;
 	for(int i = 0; i < NUM_TOF; i++){
 		io_conf.pin_bit_mask |= (1ULL << xshut[i]);
@@ -167,12 +161,35 @@ bool SensorTof::begin(){
 	}
 	vTaskDelay(pdMS_TO_TICKS(10));
 
+	i2c_master_dev_handle_t devPrueba = i2c.get_device(0x29);
+	if(devPrueba != nullptr){
+		vl53l1x_platform_registrar(0x29, devPrueba);
+		for(int i = 0; i < NUM_TOF; i++){
+			gpio_set_level(xshut[i], 1);
+		}
+		vTaskDelay(pdMS_TO_TICKS(50));
+		uint16_t idPrueba = 0;
+		uint8_t estadoPrueba = VL53L1X_ULP_GetSensorId(0x52, &idPrueba);
+		ESP_LOGI(TAG, "Prueba XSHUT todos altos: id 0x%04X estado 0x%02X", idPrueba, estadoPrueba);
+		ESP_LOGI(TAG, "Niveles I2C SDA %d SCL %d", gpio_get_level(SDA), gpio_get_level(SCL));
+		for(uint8_t a = 0x08; a < 0x78; a++){
+			if(i2c_master_probe(i2c.get_bus(), a, 20) == ESP_OK){
+				ESP_LOGI(TAG, "I2C responde en 0x%02X", a);
+			}
+		}
+		for(int i = 0; i < NUM_TOF; i++){
+			gpio_set_level(xshut[i], 0);
+		}
+		vTaskDelay(pdMS_TO_TICKS(10));
+	}
+
 	//creacion de la tarea
 	tarea = xTaskCreateStaticPinnedToCore(SensorTof::tareaTof, "tareaTof", sizeof(stackTof), this, 10, stackTof, &tcbTof, 0);
 
 	for(int i = 0; i < NUM_TOF; i++){
 		gpio_set_level(xshut[i], 1);
 		vTaskDelay(pdMS_TO_TICKS(20));
+		ESP_LOGI(TAG, "XSHUT #%d GPIO%d nivel %d", i, (int)xshut[i], gpio_get_level(xshut[i]));
 		if(!configurar(i, true)){
 			todos = false;
 		}
@@ -211,9 +228,7 @@ SensorTof::TofData SensorTof::dist(uint8_t i2c_dir){
     i2c_master_dev_handle_t dev = i2c.get_device(i2c_dir);
 
 	//iniciamos lectua
-	esp_err_t fallo = dev ? i2c_master_transmit_receive(dev, tx, 2, rx, 15, 0) : ESP_FAIL;
-
-	xTaskNotifyWaitIndexed(1, 0, ULONG_MAX, NULL, pdMS_TO_TICKS(5));
+	esp_err_t fallo = dev ? i2c_master_transmit_receive(dev, tx, 2, rx, 15, 50) : ESP_FAIL;
 
     //guardamos los datos en el struct
 	TofData res;
@@ -226,10 +241,7 @@ SensorTof::TofData SensorTof::dist(uint8_t i2c_dir){
 	tx[0] = 0x00;
 	tx[1] = 0x86;
 	tx[2] = 0x01;
-	esp_err_t limpiar = dev ? i2c_master_transmit(dev, tx, 3, 0) : ESP_FAIL;
-
-
-	xTaskNotifyWaitIndexed(1, 0, ULONG_MAX, NULL, pdMS_TO_TICKS(2));
+	esp_err_t limpiar = dev ? i2c_master_transmit(dev, tx, 3, 50) : ESP_FAIL;
 
 	//evaluaos errores
 	if(fallo != ESP_OK || limpiar != ESP_OK){
@@ -317,16 +329,6 @@ void SensorTof::tareaTof(void* pvParameters){
 		}
 	}
 	vTaskDelete(NULL);
-}
-
-//callback del DMA, se llama al finalizar una transferencia
-bool IRAM_ATTR SensorTof::dmaCallback(i2c_master_dev_handle_t dev, const i2c_master_event_data_t* event, void* arg){
-	//se notifica a la tarea que se ha completado una transferencia
-	BaseType_t cambioC = pdFALSE;
-	if (instancia != nullptr && instancia->tarea != NULL) {
-		xTaskNotifyIndexedFromISR(instancia->tarea, 1, 0, eNoAction, &cambioC);
-	}
-	return (cambioC == pdTRUE);
 }
 
 void SensorTof::nvsLeer(){

@@ -23,7 +23,7 @@ void GestorI2C::begin() {
     bus_config.clk_source = I2C_CLK_SRC_DEFAULT;
     bus_config.glitch_ignore_cnt = 7;
 	bus_config.intr_priority = 0;
-	bus_config.trans_queue_depth = 18;
+	bus_config.trans_queue_depth = 0;
     bus_config.flags.enable_internal_pullup = true;
 
     esp_err_t res = i2c_new_master_bus(&bus_config, &bus_handle);
