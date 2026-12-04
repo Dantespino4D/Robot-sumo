@@ -92,9 +92,7 @@ bool SensorTof::configurar(uint8_t i, bool arrancar){
 
 	uint16_t dev8 = (uint16_t)dir[i] << 1;
 	uint8_t config = 0;
-	config |= VL53L1X_ULP_SetInterMeasurementInMs(dev8, 33);
-	config |= VL53L1X_ULP_WrByte(dev8, 0x007F, 231);
-	config |= VL53L1X_ULP_WrByte(dev8, 0x0080, 0x3F);
+	config |= VL53L1X_ULP_SetInterMeasurementInMs(dev8, 50);
 	config |= VL53L1X_ULP_SetInterruptConfiguration(dev8, 0, 0);
 	if(config != 0){
 		ESP_LOGE(TAG, "Fallo configuracion ToF #%u (0x%02X)", i, config);
@@ -127,7 +125,7 @@ bool SensorTof::begin(){
 	//configuracion de los pines xshut
 	gpio_config_t io_conf = {};
 	io_conf.intr_type = GPIO_INTR_DISABLE;
-	io_conf.mode = GPIO_MODE_INPUT_OUTPUT;
+	io_conf.mode = GPIO_MODE_OUTPUT;
 	io_conf.pin_bit_mask = 0;
 	for(int i = 0; i < NUM_TOF; i++){
 		io_conf.pin_bit_mask |= (1ULL << xshut[i]);
@@ -161,35 +159,12 @@ bool SensorTof::begin(){
 	}
 	vTaskDelay(pdMS_TO_TICKS(10));
 
-	i2c_master_dev_handle_t devPrueba = i2c.get_device(0x29);
-	if(devPrueba != nullptr){
-		vl53l1x_platform_registrar(0x29, devPrueba);
-		for(int i = 0; i < NUM_TOF; i++){
-			gpio_set_level(xshut[i], 1);
-		}
-		vTaskDelay(pdMS_TO_TICKS(50));
-		uint16_t idPrueba = 0;
-		uint8_t estadoPrueba = VL53L1X_ULP_GetSensorId(0x52, &idPrueba);
-		ESP_LOGI(TAG, "Prueba XSHUT todos altos: id 0x%04X estado 0x%02X", idPrueba, estadoPrueba);
-		ESP_LOGI(TAG, "Niveles I2C SDA %d SCL %d", gpio_get_level(SDA), gpio_get_level(SCL));
-		for(uint8_t a = 0x08; a < 0x78; a++){
-			if(i2c_master_probe(i2c.get_bus(), a, 20) == ESP_OK){
-				ESP_LOGI(TAG, "I2C responde en 0x%02X", a);
-			}
-		}
-		for(int i = 0; i < NUM_TOF; i++){
-			gpio_set_level(xshut[i], 0);
-		}
-		vTaskDelay(pdMS_TO_TICKS(10));
-	}
-
 	//creacion de la tarea
 	tarea = xTaskCreateStaticPinnedToCore(SensorTof::tareaTof, "tareaTof", sizeof(stackTof), this, 10, stackTof, &tcbTof, 0);
 
 	for(int i = 0; i < NUM_TOF; i++){
 		gpio_set_level(xshut[i], 1);
 		vTaskDelay(pdMS_TO_TICKS(20));
-		ESP_LOGI(TAG, "XSHUT #%d GPIO%d nivel %d", i, (int)xshut[i], gpio_get_level(xshut[i]));
 		if(!configurar(i, true)){
 			todos = false;
 		}
@@ -233,7 +208,9 @@ SensorTof::TofData SensorTof::dist(uint8_t i2c_dir){
     //guardamos los datos en el struct
 	TofData res;
 	res.distancia = (rx[13] << 8) | rx[14];
-	res.estado = rx[0] & 0x1F;
+	static const uint8_t estados[] = {255, 255, 255, 5, 2, 4, 1, 7, 3, 0, 255, 255, 9, 13, 255, 255, 255, 255, 10, 6, 255, 255, 11, 12};
+	uint8_t bruto = rx[0] & 0x1F;
+	res.estado = bruto < 24 ? estados[bruto] : bruto;
 	res.señal = (rx[5] << 8) | rx[6];
 	res.ambiente = (rx[7] << 8) | rx[8];
 
@@ -289,44 +266,36 @@ void SensorTof::tareaTof(void* pvParameters){
 
 
 	SensorTof* sensor = (SensorTof*)pvParameters;
+	int indice = 0;
 	while(true){
 		esp_task_wdt_reset();
-		ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(10));
-		//verificamos que el i2c este funcionando
-		if(!sensor->i2c.verify()){
-			vTaskDelay(pdMS_TO_TICKS(5));
-			if(sensor->dist(sensor->dir[0]).estado == 255){
-				ESP_LOGE(TAG, "direcciones perdida");
-				sensor->reasignar();
+		if(sensor->presente[indice]){
+			uint8_t lista = 0;
+			if(VL53L1X_ULP_CheckForDataReady((uint16_t)sensor->dir[indice] << 1, &lista) != 0 || lista == 0){
+				indice = (indice + 1) % NUM_TOF;
+				vTaskDelay(pdMS_TO_TICKS(8));
+				continue;
 			}
-			continue;
-		}
-		//procesamos los sensores que tengan un dato listo
-		for(int i = 0; i < NUM_TOF; i++){
-			//verificamos si el sensor tiene un dato listo
-			if(sensor->listo[i]){
-				//se recolectan los datos
-				sensor->listo[i] = 0;
-				TofData res = sensor->dist(sensor->dir[i]);
-				bool valido = res.estado == 0 && res.distancia < sensor->maxd;
 
-				portENTER_CRITICAL(&sensor->mux);
-				sensor->data[i] = res;
-				if(!valido){
-					sensor->data[i].distancia = 8190;
-				}
-				portEXIT_CRITICAL(&sensor->mux);
+			TofData res = sensor->dist(sensor->dir[indice]);
+			bool valido = (res.estado == 0 || res.estado == 3 || res.estado == 6)
+				&& res.distancia > 0 && res.distancia < sensor->maxd;
 
-				//validaciones y eventos
-				if(valido){
-					//evento de deteccion
-					xEventGroupSetBits(eventos, TOF_BITS[i]);
-				}else{
-					//evento de no deteccion
-					xEventGroupClearBits(eventos, TOF_BITS[i]);
-				}
+			portENTER_CRITICAL(&sensor->mux);
+			sensor->data[indice] = res;
+			if(!valido){
+				sensor->data[indice].distancia = 8190;
+			}
+			portEXIT_CRITICAL(&sensor->mux);
+
+			if(valido){
+				xEventGroupSetBits(eventos, TOF_BITS[indice]);
+			}else{
+				xEventGroupClearBits(eventos, TOF_BITS[indice]);
 			}
 		}
+		indice = (indice + 1) % NUM_TOF;
+		vTaskDelay(pdMS_TO_TICKS(8));
 	}
 	vTaskDelete(NULL);
 }

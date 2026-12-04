@@ -493,7 +493,5 @@ function setupFormUX() {
 	}
 }
 
-document.addEventListener('DOMContentLoaded', () => {
-	setupFormUX();
-	initWebSocket();
-});
+initWebSocket();
+setupFormUX();

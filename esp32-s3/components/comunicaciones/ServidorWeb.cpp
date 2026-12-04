@@ -57,21 +57,23 @@ esp_err_t ServidorWeb::manejadorHttp(httpd_req_t* req){
 	return ESP_OK;
 }
 
-void ServidorWeb::agregarCliente(int fd){
+bool ServidorWeb::agregarCliente(int fd){
 	portENTER_CRITICAL(&muxClientes);
 	for(int i = 0; i < MAX_CLIENTES; i++){
 		if(clientes[i] == fd){
 			portEXIT_CRITICAL(&muxClientes);
-			return;
+			return false;
 		}
 	}
 	for(int i = 0; i < MAX_CLIENTES; i++){
 		if(clientes[i] < 0){
 			clientes[i] = fd;
-			break;
+			portEXIT_CRITICAL(&muxClientes);
+			return true;
 		}
 	}
 	portEXIT_CRITICAL(&muxClientes);
+	return false;
 }
 
 void ServidorWeb::quitarCliente(int fd){
@@ -139,8 +141,8 @@ esp_err_t ServidorWeb::manejadorWs(httpd_req_t* req){
 
 void ServidorWeb::begin(){
 	httpd_config_t conf = HTTPD_DEFAULT_CONFIG();
-	conf.max_uri_handlers = 6;
-	conf.max_open_sockets = 4;
+	conf.max_uri_handlers = 8;
+	conf.max_open_sockets = 7;
 	conf.lru_purge_enable = true;
 	conf.stack_size = 8192;
 	conf.send_wait_timeout = 2;
@@ -327,16 +329,20 @@ void ServidorWeb::difundir(){
 	if(servidor == nullptr){
 		return;
 	}
-	int copia[MAX_CLIENTES];
-	portENTER_CRITICAL(&muxClientes);
-	for(int i = 0; i < MAX_CLIENTES; i++){
-		copia[i] = clientes[i];
+	size_t cantidad = MAX_CLIENTES + 5;
+	int fds[MAX_CLIENTES + 5];
+	if(httpd_get_client_list(servidor, &cantidad, fds) != ESP_OK){
+		return;
 	}
-	portEXIT_CRITICAL(&muxClientes);
-
-	for(int i = 0; i < MAX_CLIENTES; i++){
-		if(copia[i] >= 0){
-			enviarTelemetria(copia[i]);
+	for(size_t i = 0; i < cantidad; i++){
+		int fd = fds[i];
+		if(httpd_ws_get_fd_info(servidor, fd) != HTTPD_WS_CLIENT_WEBSOCKET){
+			continue;
 		}
+		if(agregarCliente(fd)){
+			enviarHello(fd);
+			enviarConfig(fd);
+		}
+		enviarTelemetria(fd);
 	}
 }

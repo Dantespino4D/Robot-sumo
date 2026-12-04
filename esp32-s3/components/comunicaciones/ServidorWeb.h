@@ -25,7 +25,7 @@ class ServidorWeb{
 
 		static esp_err_t manejadorHttp(httpd_req_t* req);
 		static esp_err_t manejadorWs(httpd_req_t* req);
-		void agregarCliente(int fd);
+		bool agregarCliente(int fd);
 		void quitarCliente(int fd);
 		void enviar(cJSON* raiz, int fd);
 		void enviarHello(int fd);
