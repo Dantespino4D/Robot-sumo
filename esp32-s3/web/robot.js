@@ -19,7 +19,8 @@ const telemetryState = {
 	tcrt: { fl: null, fr: null, bl: null, br: null },
 	motors: { left: null, right: null, stallL: null, stallR: null },
 	fsm: { state: null, strategy: null, cycleTime: null, started: false, estop: false },
-	storage: { used: null, total: null, matches: null },
+	storage: { used: null, total: null, matches: null, matchesList: [] },
+	sync: { state: 'IDLE', match: '', chunksSent: null, chunksTotal: null, bytesSent: null, bytesTotal: null, message: '' },
 	mqttConnected: false,
 	battery: { raw: null, mv: null },
 	evasion: false,
@@ -154,6 +155,7 @@ function actualizarEstop() {
 	const btnResume = document.getElementById('btn-resume');
 	if (btnEstop) btnEstop.classList.toggle('activo', activo);
 	if (btnResume) btnResume.hidden = !activo;
+	actualizarBotonSync();
 }
 
 function manejarAck(d) {
@@ -178,6 +180,8 @@ function manejarAck(d) {
 		mostrarToast('Perfil guardado.', 'safe');
 	} else if (comando === 'DELETE_PROFILE') {
 		mostrarToast('Perfil eliminado.', 'safe');
+	} else if (comando === 'SYNC_START') {
+		mostrarToast('Sincronización iniciada…', 'warning');
 	} else {
 		mostrarToast('Orden confirmada.', 'safe');
 	}
@@ -294,6 +298,116 @@ function borrarPerfil() {
 
 function recargarPerfiles() {
 	enviarPerfilComando('LIST_PROFILES');
+}
+
+function actualizarBotonSync() {
+	const btn = document.getElementById('btn-sync-tig');
+	if (!btn) return;
+	const activo = telemetryState.sync.state === 'PUBLICANDO'
+		|| telemetryState.sync.state === 'ESPERANDO_ACK'
+		|| telemetryState.sync.state === 'BORRANDO';
+	const hay = telemetryState.storage.matchesList.length > 0;
+	const parado = telemetryState.fsm.estop === true;
+	btn.disabled = activo || !hay || !telemetryState.mqttConnected || !parado;
+	btn.classList.toggle('loading', activo);
+	if (!telemetryState.mqttConnected) {
+		btn.title = 'MQTT sin conexión';
+	} else if (!hay) {
+		btn.title = 'No hay combates guardados';
+	} else if (!parado) {
+		btn.title = 'Activa STOP para sincronizar';
+	} else {
+		btn.title = '';
+	}
+}
+
+function actualizarMatchList(d) {
+	const lista = Array.isArray(d.matches) ? d.matches : [];
+	telemetryState.storage.matchesList = lista.filter(m => m && typeof m.name === 'string');
+	telemetryState.storage.matches = telemetryState.storage.matchesList.length;
+	const select = document.getElementById('match-select');
+	if (select) {
+		const anterior = select.value;
+		select.innerHTML = '';
+		telemetryState.storage.matchesList.forEach(m => {
+			const opt = document.createElement('option');
+			opt.value = m.name;
+			const kb = Number.isFinite(Number(m.bytes)) ? `${(Number(m.bytes) / 1024).toFixed(1)} KB` : '--';
+			const resultado = Number(m.result) === 1 ? 'V' : Number(m.result) === 2 ? 'D' : '?';
+			opt.textContent = `${m.name} (${kb}, ${resultado})`;
+			select.appendChild(opt);
+		});
+		if (telemetryState.storage.matchesList.some(m => m.name === anterior)) {
+			select.value = anterior;
+		}
+	}
+	actualizarBotonSync();
+}
+
+function actualizarMqttStatus(d) {
+	telemetryState.mqttConnected = d.connected === true;
+	const led = document.getElementById('mqtt-led');
+	if (led) {
+		led.classList.toggle('connected', telemetryState.mqttConnected);
+		led.title = telemetryState.mqttConnected ? 'MQTT conectado' : 'MQTT desconectado';
+	}
+	actualizarBotonSync();
+}
+
+function actualizarSyncProgress(d) {
+	const anterior = telemetryState.sync.state;
+	const sync = telemetryState.sync;
+	sync.state = typeof d.state === 'string' ? d.state : 'IDLE';
+	sync.match = typeof d.match_id === 'string' ? d.match_id : '';
+	sync.chunksSent = numero(d.chunks_sent);
+	sync.chunksTotal = numero(d.chunks_total);
+	sync.bytesSent = numero(d.bytes_sent);
+	sync.bytesTotal = numero(d.bytes_total);
+	sync.message = typeof d.message === 'string' ? d.message : '';
+
+	const wrap = document.getElementById('sync-progress');
+	const fill = document.getElementById('sync-fill');
+	const text = document.getElementById('sync-text');
+	if (wrap) wrap.classList.toggle('hidden', sync.state === 'IDLE' && !sync.match);
+	let percent = 0;
+	if (Number.isFinite(sync.chunksTotal) && sync.chunksTotal > 0 && Number.isFinite(sync.chunksSent)) {
+		percent = (sync.chunksSent / sync.chunksTotal) * 100;
+	}
+	if (fill) fill.style.width = `${Math.min(100, Math.max(0, percent))}%`;
+	if (text) {
+		const partes = [];
+		if (sync.match) partes.push(sync.match);
+		partes.push(sync.state);
+		if (Number.isFinite(sync.chunksSent) && Number.isFinite(sync.chunksTotal)) {
+			partes.push(`${sync.chunksSent}/${sync.chunksTotal} trozos`);
+		}
+		if (Number.isFinite(sync.bytesSent) && Number.isFinite(sync.bytesTotal)) {
+			partes.push(`${(sync.bytesSent / 1024).toFixed(1)}/${(sync.bytesTotal / 1024).toFixed(1)} KB`);
+		}
+		if (sync.message) partes.push(sync.message);
+		text.textContent = partes.join(' · ');
+	}
+	if (sync.state === 'COMPLETO' && anterior !== 'COMPLETO') {
+		mostrarToast('Combate sincronizado y borrado.', 'safe');
+		enviarComando('LIST_MATCHES');
+	} else if (sync.state === 'ERROR' && anterior !== 'ERROR') {
+		mostrarToast(`Sync: ${sync.message || 'error'}`, 'warning');
+		enviarComando('LIST_MATCHES');
+	}
+	actualizarBotonSync();
+}
+
+function enviarComando(tipo, extras) {
+	if (!ws || ws.readyState !== WebSocket.OPEN) {
+		mostrarToast('Sin conexión con el robot.', 'warning');
+		return null;
+	}
+	const request_id = nuevoRequestId();
+	solicitudes.set(request_id, { tipo, ts: Date.now() });
+	const mensaje = { type: tipo, request_id };
+	if (extras) Object.assign(mensaje, extras);
+	ws.send(JSON.stringify(mensaje));
+	return request_id;
 }
 
 
@@ -533,6 +647,7 @@ function aplicarHello(d) {
 	if (typeof d.estop === 'boolean') {
 		telemetryState.fsm.estop = d.estop;
 	}
+	actualizarBotonSync();
 	updateTelemetryUI();
 }
 
@@ -604,6 +719,7 @@ function initWebSocket() {
 		actualizarConexion();
 		ws.send(JSON.stringify({ type: 'GET_CONFIG', request_id: nuevoRequestId() }));
 		ws.send(JSON.stringify({ type: 'LIST_PROFILES', request_id: nuevoRequestId() }));
+		ws.send(JSON.stringify({ type: 'LIST_MATCHES', request_id: nuevoRequestId() }));
 	};
 
 	ws.onclose = () => {
@@ -626,6 +742,12 @@ function initWebSocket() {
 				actualizarListaPerfiles(data);
 			} else if (data.type === 'PROFILE_SNAPSHOT') {
 				aplicarPerfil(data);
+			} else if (data.type === 'MATCH_LIST') {
+				actualizarMatchList(data);
+			} else if (data.type === 'SYNC_PROGRESS') {
+				actualizarSyncProgress(data);
+			} else if (data.type === 'MQTT_STATUS') {
+				actualizarMqttStatus(data);
 			} else if (data.type === 'ACK') {
 				manejarAck(data);
 			} else if (data.type === 'ERROR') {
@@ -688,7 +810,16 @@ function setupFormUX() {
 	const btnTig = document.getElementById('btn-sync-tig');
 	if (btnTig) {
 		btnTig.addEventListener('click', () => {
-			mostrarToast('La sincronización MQTT estará disponible en el hito H8.', 'warning');
+			const select = document.getElementById('match-select');
+			const match = select ? select.value : '';
+			if (!match) {
+				mostrarToast('Selecciona un combate.', 'warning');
+				return;
+			}
+			if (enviarComando('SYNC_START', { match_id: match })) {
+				btnTig.disabled = true;
+				mostrarToast('Sincronización iniciada…', 'warning');
+			}
 		});
 	}
 

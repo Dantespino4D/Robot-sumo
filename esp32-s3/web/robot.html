@@ -336,7 +336,15 @@
 				</div>
 			</div>
 
-			<button id="btn-sync-tig" class="btn-sync">Sincronizar y Vaciar LittleFS</button>
+			<div class="sync-controls">
+				<select id="match-select"></select>
+				<button id="btn-sync-tig" class="btn-sync" disabled>Sincronizar seleccionado</button>
+			</div>
+			<div class="sync-progress hidden" id="sync-progress">
+				<div class="sync-bar-wrap"><div class="sync-fill" id="sync-fill"></div></div>
+				<span class="sync-text" id="sync-text">--</span>
+			</div>
+			<p class="sync-note">Activa STOP antes de sincronizar. El combate se borra del robot solo tras el ACK del servidor.</p>
 		</div> <!-- .tig-sync-card -->
 
 		<div class="card match-score-card">

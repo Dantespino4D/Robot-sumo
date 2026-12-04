@@ -13,6 +13,7 @@
 #include "RegistroCombate.h"
 #include "Almacenamiento.h"
 #include "ServidorWeb.h"
+#include "Sincronizacion.h"
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "rgb.h"
@@ -68,6 +69,7 @@ Almacenamiento alm;
 
 // objeto del servidor web en modo prueba
 ServidorWeb* web = nullptr;
+Sincronizacion* sincro = nullptr;
 
 //handle de la tarea del robot
 TaskHandle_t th_robot = NULL;
@@ -462,6 +464,9 @@ void comunicaciones() {
 
 		//se inicializa el wifi y el MQTT
  		wi.begin();
+		sincro = new Sincronizacion(&alm, &mq);
+		sincro->begin();
+		mq.setSincronizacion(sincro);
  		mq.begin();
 
 	}else{
@@ -479,7 +484,7 @@ void comunicaciones() {
 	xTaskCreateStaticPinnedToCore(telemetria, "telemetria", sizeof(stackTelemetria), NULL, 1, stackTelemetria, &tcbTelemetria, 0);
 
 	if(modo == 0){
-		web = new ServidorWeb(tm, reg, &alm, me, &wi, modo);
+		web = new ServidorWeb(tm, reg, &alm, me, &wi, modo, sincro);
 		web->begin();
 		xTaskCreateStaticPinnedToCore(websocket, "websocket", sizeof(stackWeb), NULL, 1, stackWeb, &tcbWeb, 0);
 	}

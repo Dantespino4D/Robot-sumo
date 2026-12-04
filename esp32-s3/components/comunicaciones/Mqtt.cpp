@@ -1,6 +1,7 @@
 #include "Mqtt.h"
 #include "Ota.h"
 #include "Nvs.h"
+#include "Sincronizacion.h"
 #include "esp_event_base.h"
 #include "mqtt_client.h"
 #include "esp_log.h"
@@ -10,12 +11,21 @@
 
 static const char *TAG = "MQTT";
 
+Mqtt::Mqtt() :
+	cliente(nullptr),
+	conectado(false),
+	sync(nullptr)
+{}
+
 void Mqtt::begin(){
 	//se configura
 	esp_mqtt_client_config_t mqttC = {};
 	mqttC.broker.address.uri = BROKER;
 	mqttC.credentials.username = USUARIO;
 	mqttC.credentials.authentication.password = PASSWORD;
+	mqttC.buffer.size = 8192;
+	mqttC.buffer.out_size = 8192;
+	mqttC.outbox.limit = 32768;
 
 	//se inicializa
 	this->cliente = esp_mqtt_client_init(&mqttC);
@@ -38,11 +48,14 @@ void Mqtt::evento(void* arg, esp_event_base_t base, int32_t id, void* data){
 	switch((esp_mqtt_event_id_t)id){
 		case MQTT_EVENT_CONNECTED:
 			ESP_LOGI(TAG, "mqtt exitoso");
+			self->conectado = true;
 			esp_mqtt_client_subscribe(self->cliente, "robot/ota", 1);
 			esp_mqtt_client_subscribe(self->cliente, "robot/conf", 1);
+			esp_mqtt_client_subscribe(self->cliente, "robot/sync/ack", 1);
 			self->pub("", "robot/ota/log", 1, 0);
 			break;
 		case MQTT_EVENT_DISCONNECTED:
+			self->conectado = false;
 			ESP_LOGE(TAG, "mqtt se desconecto");
 			break;
 		case MQTT_EVENT_DATA:
@@ -64,6 +77,10 @@ void Mqtt::evento(void* arg, esp_event_base_t base, int32_t id, void* data){
 			}else if(strncmp(event->topic, "robot/conf", event->topic_len) == 0){
 				//se recibe y establece la configuracion enviada por un json
 				self->configuracion_json(event);
+			}else if(event->topic_len == 14 && strncmp(event->topic, "robot/sync/ack", 14) == 0){
+				if(self->sync != nullptr){
+					self->sync->encolarAck(event->data, event->data_len);
+				}
 			}
 			break;
 		case MQTT_EVENT_ERROR:
@@ -76,7 +93,17 @@ void Mqtt::evento(void* arg, esp_event_base_t base, int32_t id, void* data){
 
 }
 void Mqtt::pub(const char* men, const char* top, int q, int r){
-	esp_mqtt_client_publish(cliente, top, men, 0, q, r);
+	if(cliente != nullptr){
+		esp_mqtt_client_publish(cliente, top, men, 0, q, r);
+	}
+}
+
+bool Mqtt::pubBin(const void* datos, size_t largo, const char* top, int q, int r){
+	if(cliente == nullptr || datos == nullptr || top == nullptr){
+		return false;
+	}
+	int id = esp_mqtt_client_publish(cliente, top, (const char*)datos, largo, q, r);
+	return id >= 0;
 }
 
 //metodo para extraer el resto de configuraciones del json para guardarlas en la Nvs

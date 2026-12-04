@@ -104,7 +104,8 @@ void Wifi::evento(void* arg, esp_event_base_t base, int32_t id, void* data){
 		self->intentos = 0;
 		self->mdns();
 		xEventGroupSetBits(self->e, WIFI_CONNECTED);
-		ESP_LOGI(TAG, "STA conectado");
+		ip_event_got_ip_t* eventoIp = (ip_event_got_ip_t*)data;
+		ESP_LOGI(TAG, "STA conectado, IP " IPSTR, IP2STR(&eventoIp->ip_info.ip));
 	}
 }
 

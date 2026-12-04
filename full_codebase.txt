@@ -29,12 +29,1376 @@ extern int16_t vels_2[ESTADOS];
 
 
 ==========================================
+FILE PATH: ./esp32-s3/components/almacenamiento/Almacenamiento.cpp
+==========================================
+
+#include "Almacenamiento.h"
+#include "esp_littlefs.h"
+#include "esp_rom_crc.h"
+#include "esp_err.h"
+#include "esp_log.h"
+#include "Nvs.h"
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <dirent.h>
+
+#define RUTA_LITTLEFS "/littlefs"
+#define PARTICION_LITTLEFS "littlefs"
+#define MAGIC_COMBATE 0x314D534Du
+#define VERSION_COMBATE 1
+#define FRECUENCIA_COMBATE 50
+#define MAX_COMBATES 8
+
+static const char* TAG = "almacenamiento";
+
+bool Almacenamiento::montar(){
+	esp_vfs_littlefs_conf_t conf = {};
+	conf.base_path = RUTA_LITTLEFS;
+	conf.partition_label = PARTICION_LITTLEFS;
+	conf.format_if_mount_failed = false;
+
+	esp_err_t err = esp_vfs_littlefs_register(&conf);
+	if(err != ESP_OK){
+		Nvs nvs("sistema");
+		int32_t formateado = nvs.leer("littlefs_listo", 0);
+		if(formateado == 0){
+			ESP_LOGW(TAG, "LittleFS sin formatear, formateando una sola vez");
+			if(esp_littlefs_format(PARTICION_LITTLEFS) == ESP_OK){
+				nvs.guardar("littlefs_listo", 1);
+				err = esp_vfs_littlefs_register(&conf);
+			}
+		}
+	}
+	if(err != ESP_OK){
+		ESP_LOGE(TAG, "no se pudo montar LittleFS: %s", esp_err_to_name(err));
+		return false;
+	}
+	limpiarTemporales();
+	ESP_LOGI(TAG, "LittleFS montado, %d combates, %u bytes libres", listarCombates(), (unsigned)espacioLibre());
+	return true;
+}
+
+bool Almacenamiento::guardarCombate(const Datos* buf, uint32_t n, uint32_t uptime0, uint8_t resultado){
+	if(buf == nullptr || n == 0){
+		ESP_LOGE(TAG, "combate sin muestras");
+		return false;
+	}
+
+	char ruta[64];
+	snprintf(ruta, sizeof(ruta), "%s/combate.tmp", RUTA_LITTLEFS);
+
+	FILE* f = fopen(ruta, "wb");
+	if(f == nullptr){
+		ESP_LOGE(TAG, "no se pudo abrir el temporal");
+		return false;
+	}
+
+	CabeceraCombate cab;
+	memset(&cab, 0, sizeof(cab));
+	cab.magic = MAGIC_COMBATE;
+	cab.version = VERSION_COMBATE;
+	cab.freq_hz = FRECUENCIA_COMBATE;
+	cab.num_muestras = n;
+	cab.tam_muestra = sizeof(Datos);
+	cab.uptime0_ms = uptime0;
+	cab.resultado = resultado;
+
+	uint32_t crc = esp_rom_crc32_le(0, (const uint8_t*)&cab, sizeof(cab));
+	crc = esp_rom_crc32_le(crc, (const uint8_t*)buf, n * sizeof(Datos));
+	cab.crc = crc;
+
+	bool ok = true;
+	if(fwrite(&cab, sizeof(cab), 1, f) != 1){
+		ok = false;
+	}
+	if(ok && fwrite(buf, sizeof(Datos), n, f) != n){
+		ok = false;
+	}
+	if(fflush(f) != 0){
+		ok = false;
+	}
+	if(fclose(f) != 0){
+		ok = false;
+	}
+	if(!ok){
+		remove(ruta);
+		ESP_LOGE(TAG, "fallo al escribir el temporal");
+		return false;
+	}
+
+	int indice = 1;
+	for(; indice <= MAX_COMBATES; indice++){
+		char destino[64];
+		snprintf(destino, sizeof(destino), "%s/combate_%04d.bin", RUTA_LITTLEFS, indice);
+		FILE* existe = fopen(destino, "rb");
+		if(existe == nullptr){
+			break;
+		}
+		fclose(existe);
+	}
+	if(indice > MAX_COMBATES){
+		remove(ruta);
+		ESP_LOGW(TAG, "STORAGE_FULL: no se sobrescriben combates");
+		return false;
+	}
+
+	char destino[64];
+	snprintf(destino, sizeof(destino), "%s/combate_%04d.bin", RUTA_LITTLEFS, indice);
+	if(rename(ruta, destino) != 0){
+		remove(ruta);
+		ESP_LOGE(TAG, "no se pudo renombrar el combate");
+		return false;
+	}
+
+	ESP_LOGI(TAG, "combate guardado: %s, %u muestras, resultado %u", destino, (unsigned)n, (unsigned)resultado);
+	return true;
+}
+
+bool Almacenamiento::nombreValido(const char* nombre){
+	if(nombre == nullptr){
+		return false;
+	}
+	size_t largo = strlen(nombre);
+	if(largo < 13 || largo > 16){
+		return false;
+	}
+	if(strncmp(nombre, "combate_", 8) != 0){
+		return false;
+	}
+	if(strcmp(nombre + largo - 4, ".bin") != 0){
+		return false;
+	}
+	for(size_t i = 8; i < largo - 4; i++){
+		if(nombre[i] < '0' || nombre[i] > '9'){
+			return false;
+		}
+	}
+	return true;
+}
+
+static int compararCombates(const void* a, const void* b){
+	return strcmp(((const CombateInfo*)a)->nombre, ((const CombateInfo*)b)->nombre);
+}
+
+int Almacenamiento::listar(CombateInfo* info, int max){
+	DIR* dir = opendir(RUTA_LITTLEFS);
+	if(dir == nullptr){
+		return 0;
+	}
+
+	int total = 0;
+	int guardados = 0;
+	struct dirent* entrada;
+	while((entrada = readdir(dir)) != nullptr){
+		if(!nombreValido(entrada->d_name)){
+			continue;
+		}
+
+		char ruta[300];
+		snprintf(ruta, sizeof(ruta), "%s/%s", RUTA_LITTLEFS, entrada->d_name);
+		FILE* f = fopen(ruta, "rb");
+		if(f == nullptr){
+			continue;
+		}
+		CabeceraCombate cab;
+		if(fread(&cab, sizeof(cab), 1, f) != 1 || cab.magic != MAGIC_COMBATE || cab.version != VERSION_COMBATE || cab.tam_muestra != sizeof(Datos)){
+			fclose(f);
+			continue;
+		}
+		if(fseek(f, 0, SEEK_END) != 0){
+			fclose(f);
+			continue;
+		}
+		long bytes = ftell(f);
+		fclose(f);
+		if(bytes < (long)sizeof(cab)){
+			continue;
+		}
+		uint64_t esperado = (uint64_t)sizeof(cab) + (uint64_t)cab.num_muestras * cab.tam_muestra;
+		if((uint64_t)bytes != esperado){
+			continue;
+		}
+		if(info != nullptr && guardados < max){
+			size_t largoNombre = strlen(entrada->d_name);
+			if(largoNombre >= sizeof(info[guardados].nombre)){
+				largoNombre = sizeof(info[guardados].nombre) - 1;
+			}
+			memcpy(info[guardados].nombre, entrada->d_name, largoNombre);
+			info[guardados].nombre[largoNombre] = '\0';
+			info[guardados].bytes = (uint32_t)bytes;
+			info[guardados].muestras = cab.num_muestras;
+			info[guardados].uptime0_ms = cab.uptime0_ms;
+			info[guardados].resultado = cab.resultado;
+			guardados++;
+		}
+		total++;
+	}
+	closedir(dir);
+	if(info != nullptr && guardados > 1){
+		qsort(info, guardados, sizeof(CombateInfo), compararCombates);
+	}
+	return total;
+}
+
+int Almacenamiento::listarCombates(){
+	return listar(nullptr, 0);
+}
+
+bool Almacenamiento::borrarCombate(const char* nombre){
+	if(!nombreValido(nombre)){
+		return false;
+	}
+	char ruta[300];
+	snprintf(ruta, sizeof(ruta), "%s/%s", RUTA_LITTLEFS, nombre);
+	return remove(ruta) == 0;
+}
+
+bool Almacenamiento::abrirCombate(const char* nombre, CombateArchivo* archivo){
+	if(!nombreValido(nombre) || archivo == nullptr){
+		return false;
+	}
+	memset(archivo, 0, sizeof(CombateArchivo));
+	char ruta[300];
+	snprintf(ruta, sizeof(ruta), "%s/%s", RUTA_LITTLEFS, nombre);
+	FILE* f = fopen(ruta, "rb");
+	if(f == nullptr){
+		return false;
+	}
+	CabeceraCombate cab;
+	if(fread(&cab, sizeof(cab), 1, f) != 1 || cab.magic != MAGIC_COMBATE || cab.version != VERSION_COMBATE || cab.tam_muestra != sizeof(Datos)){
+		fclose(f);
+		return false;
+	}
+	if(fseek(f, 0, SEEK_END) != 0){
+		fclose(f);
+		return false;
+	}
+	long bytes = ftell(f);
+	if(bytes < (long)sizeof(cab)){
+		fclose(f);
+		return false;
+	}
+	uint64_t esperado = (uint64_t)sizeof(cab) + (uint64_t)cab.num_muestras * cab.tam_muestra;
+	if((uint64_t)bytes != esperado){
+		fclose(f);
+		return false;
+	}
+	if(fseek(f, sizeof(cab), SEEK_SET) != 0){
+		fclose(f);
+		return false;
+	}
+	archivo->archivo = f;
+	archivo->cabecera = cab;
+	archivo->bytes = (uint32_t)bytes;
+	return true;
+}
+
+size_t Almacenamiento::leerCombate(CombateArchivo* archivo, void* datos, size_t largo){
+	if(archivo == nullptr || archivo->archivo == nullptr || datos == nullptr || largo == 0){
+		return 0;
+	}
+	return fread(datos, 1, largo, archivo->archivo);
+}
+
+void Almacenamiento::cerrarCombate(CombateArchivo* archivo){
+	if(archivo != nullptr && archivo->archivo != nullptr){
+		fclose(archivo->archivo);
+		archivo->archivo = nullptr;
+	}
+}
+
+uint32_t Almacenamiento::espacioLibre(){
+	size_t total = 0;
+	size_t usado = 0;
+	if(esp_littlefs_info(PARTICION_LITTLEFS, &total, &usado) != ESP_OK){
+		return 0;
+	}
+	if(usado > total){
+		return 0;
+	}
+	return (uint32_t)(total - usado);
+}
+
+uint32_t Almacenamiento::espacioTotal(){
+	size_t total = 0;
+	size_t usado = 0;
+	if(esp_littlefs_info(PARTICION_LITTLEFS, &total, &usado) != ESP_OK){
+		return 0;
+	}
+	return (uint32_t)total;
+}
+
+bool Almacenamiento::borrarTodo(){
+	DIR* dir = opendir(RUTA_LITTLEFS);
+	if(dir == nullptr){
+		return false;
+	}
+
+	bool ok = true;
+	struct dirent* entrada;
+	while((entrada = readdir(dir)) != nullptr){
+		if(strncmp(entrada->d_name, "combate_", 8) != 0){
+			continue;
+		}
+		char ruta[300];
+		snprintf(ruta, sizeof(ruta), "%s/%s", RUTA_LITTLEFS, entrada->d_name);
+		if(remove(ruta) != 0){
+			ok = false;
+		}
+	}
+	closedir(dir);
+	return ok;
+}
+
+void Almacenamiento::limpiarTemporales(){
+	DIR* dir = opendir(RUTA_LITTLEFS);
+	if(dir == nullptr){
+		return;
+	}
+
+	struct dirent* entrada;
+	while((entrada = readdir(dir)) != nullptr){
+		size_t len = strlen(entrada->d_name);
+		if(len < 4 || strcmp(entrada->d_name + len - 4, ".tmp") != 0){
+			continue;
+		}
+		char ruta[300];
+		snprintf(ruta, sizeof(ruta), "%s/%s", RUTA_LITTLEFS, entrada->d_name);
+		remove(ruta);
+	}
+	closedir(dir);
+}
+
+
+==========================================
+FILE PATH: ./esp32-s3/components/almacenamiento/Almacenamiento.h
+==========================================
+
+#ifndef ALMACENAMIENTO_H
+#define ALMACENAMIENTO_H
+
+#include <cstdint>
+#include <cstdio>
+#include "DatosT.h"
+
+struct CabeceraCombate{
+	uint32_t magic;
+	uint16_t version;
+	uint16_t freq_hz;
+	uint32_t num_muestras;
+	uint32_t tam_muestra;
+	uint32_t uptime0_ms;
+	uint8_t resultado;
+	uint8_t relleno[3];
+	uint32_t crc;
+};
+
+struct CombateInfo{
+	char nombre[32];
+	uint32_t bytes;
+	uint32_t muestras;
+	uint32_t uptime0_ms;
+	uint8_t resultado;
+};
+
+struct CombateArchivo{
+	FILE* archivo;
+	CabeceraCombate cabecera;
+	uint32_t bytes;
+};
+
+class Almacenamiento{
+	private:
+		void limpiarTemporales();
+	public:
+		bool montar();
+		bool guardarCombate(const Datos* buf, uint32_t n, uint32_t uptime0, uint8_t resultado);
+		int listarCombates();
+		int listar(CombateInfo* info, int max);
+		bool borrarCombate(const char* nombre);
+		bool abrirCombate(const char* nombre, CombateArchivo* archivo);
+		size_t leerCombate(CombateArchivo* archivo, void* datos, size_t largo);
+		void cerrarCombate(CombateArchivo* archivo);
+		static bool nombreValido(const char* nombre);
+		uint32_t espacioLibre();
+		uint32_t espacioTotal();
+		bool borrarTodo();
+};
+
+#endif
+
+
+==========================================
+FILE PATH: ./esp32-s3/components/almacenamiento/DatosT.h
+==========================================
+
+#ifndef DATOS_H
+#define DATOS_H
+
+#include <cstdint>
+
+struct Datos{
+	int estado;
+	int estrategia;
+	uint8_t banderas;
+	uint16_t ToF[6];
+	uint8_t estadoToF[6];
+	uint16_t señalToF[6];
+	uint16_t ambienteToF[6];
+	uint16_t bateria;
+	uint16_t bateria_mv;
+	int16_t pwm[2];
+	uint16_t drv[4];
+	uint32_t tiempo;
+	uint32_t heap;
+	int wifi;
+	int ciclo;
+	uint8_t Tcrt[4];
+	uint32_t seq;
+	uint8_t spi_fallos;
+};
+
+#endif
+
+
+==========================================
+FILE PATH: ./esp32-s3/components/almacenamiento/GestorPerfiles.cpp
+==========================================
+
+#include "GestorPerfiles.h"
+#include "Nvs.h"
+#include <cctype>
+#include <cstdio>
+#include <cstring>
+
+static const char* NOMBRE_ESPACIO = "perfiles";
+
+bool GestorPerfiles::nombreValido(const char* nombre){
+	if(nombre == nullptr){
+		return false;
+	}
+	size_t largo = strlen(nombre);
+	if(largo == 0 || largo > NOMBRE_MAX){
+		return false;
+	}
+	if(nombre[0] == ' ' || nombre[largo - 1] == ' '){
+		return false;
+	}
+	for(size_t i = 0; i < largo; i++){
+		unsigned char c = (unsigned char)nombre[i];
+		if(c < 0x20 || c > 0x7E){
+			return false;
+		}
+	}
+	return true;
+}
+
+bool GestorPerfiles::mismoNombre(const char* a, const char* b){
+	if(a == nullptr || b == nullptr){
+		return false;
+	}
+	while(*a != '\0' && *b != '\0'){
+		if(tolower((unsigned char)*a) != tolower((unsigned char)*b)){
+			return false;
+		}
+		a++;
+		b++;
+	}
+	return *a == '\0' && *b == '\0';
+}
+
+void GestorPerfiles::claveDe(int slot, char* clave, size_t max){
+	snprintf(clave, max, "p%d", slot);
+}
+
+int GestorPerfiles::buscar(const char* nombre) const {
+	for(int i = 0; i < MAX; i++){
+		if(indice.nombres[i][0] != '\0' && mismoNombre(indice.nombres[i], nombre)){
+			return i;
+		}
+	}
+	return -1;
+}
+
+int GestorPerfiles::libre() const {
+	for(int i = 0; i < MAX; i++){
+		if(indice.nombres[i][0] == '\0'){
+			return i;
+		}
+	}
+	return -1;
+}
+
+bool GestorPerfiles::cargarIndice(){
+	Nvs nvs(NOMBRE_ESPACIO);
+	size_t largo = sizeof(Indice);
+	if(!nvs.leerBlob("indice", &indice, &largo)){
+		return false;
+	}
+	if(largo != sizeof(Indice) || indice.magic != MAGIC_INDICE || indice.version != VERSION || indice.cantidad > MAX){
+		return false;
+	}
+	int contador = 0;
+	for(int i = 0; i < MAX; i++){
+		if(indice.nombres[i][0] == '\0'){
+			continue;
+		}
+		if(memchr(indice.nombres[i], '\0', NOMBRE_MAX + 1) == nullptr || !nombreValido(indice.nombres[i])){
+			return false;
+		}
+		for(int j = 0; j < i; j++){
+			if(indice.nombres[j][0] != '\0' && mismoNombre(indice.nombres[i], indice.nombres[j])){
+				return false;
+			}
+		}
+		contador++;
+	}
+	return contador == indice.cantidad;
+}
+
+bool GestorPerfiles::guardarIndice(){
+	Nvs nvs(NOMBRE_ESPACIO);
+	if(!nvs.guardarBlob("indice", &indice, sizeof(Indice))){
+		return false;
+	}
+	Indice verificado{};
+	size_t largo = sizeof(Indice);
+	if(!nvs.leerBlob("indice", &verificado, &largo)){
+		return false;
+	}
+	return largo == sizeof(Indice) && memcmp(&indice, &verificado, sizeof(Indice)) == 0;
+}
+
+bool GestorPerfiles::begin(){
+	if(cargarIndice()){
+		return true;
+	}
+
+	memset(&indice, 0, sizeof(indice));
+	indice.magic = MAGIC_INDICE;
+	indice.version = VERSION;
+	indice.cantidad = 0;
+
+	Nvs nvs(NOMBRE_ESPACIO);
+	for(int i = 0; i < MAX; i++){
+		char clave[8];
+		claveDe(i, clave, sizeof(clave));
+		size_t largo = sizeof(blob);
+		if(!nvs.leerBlob(clave, blob, &largo)){
+			continue;
+		}
+		if(largo < sizeof(Cabecera)){
+			continue;
+		}
+		Cabecera cabecera{};
+		memcpy(&cabecera, blob, sizeof(cabecera));
+		if(cabecera.magic != MAGIC_PERFIL || cabecera.version != VERSION || cabecera.largo > JSON_MAX){
+			continue;
+		}
+		if(sizeof(Cabecera) + cabecera.largo > largo || !nombreValido(cabecera.nombre)){
+			continue;
+		}
+		bool duplicado = false;
+		for(int j = 0; j < i; j++){
+			if(indice.nombres[j][0] != '\0' && mismoNombre(indice.nombres[j], cabecera.nombre)){
+				duplicado = true;
+				break;
+			}
+		}
+		if(duplicado){
+			continue;
+		}
+		memcpy(indice.nombres[i], cabecera.nombre, NOMBRE_MAX + 1);
+		indice.nombres[i][NOMBRE_MAX] = '\0';
+		indice.cantidad++;
+	}
+	return guardarIndice();
+}
+
+int GestorPerfiles::listar(char nombres[][NOMBRE_MAX + 1], int max) const {
+	if(nombres == nullptr || max <= 0){
+		return 0;
+	}
+	int contador = 0;
+	for(int i = 0; i < MAX && contador < max; i++){
+		if(indice.nombres[i][0] != '\0'){
+			memcpy(nombres[contador], indice.nombres[i], NOMBRE_MAX + 1);
+			contador++;
+		}
+	}
+	return contador;
+}
+
+ResultadoPerfil GestorPerfiles::guardar(const char* nombre, const char* json){
+	if(!nombreValido(nombre) || json == nullptr){
+		return ResultadoPerfil::NOMBRE_INVALIDO;
+	}
+	size_t largoJson = strlen(json);
+	if(largoJson == 0 || largoJson > JSON_MAX){
+		return ResultadoPerfil::JSON_GRANDE;
+	}
+	if(buscar(nombre) >= 0){
+		return ResultadoPerfil::EXISTE;
+	}
+	int slot = libre();
+	if(slot < 0){
+		return ResultadoPerfil::LLENOS;
+	}
+
+	Cabecera cabecera{};
+	cabecera.magic = MAGIC_PERFIL;
+	cabecera.version = VERSION;
+	cabecera.largo = (uint16_t)largoJson;
+	snprintf(cabecera.nombre, NOMBRE_MAX + 1, "%s", nombre);
+
+	memcpy(blob, &cabecera, sizeof(cabecera));
+	memcpy(blob + sizeof(cabecera), json, largoJson);
+	size_t largoBlob = sizeof(cabecera) + largoJson;
+
+	char clave[8];
+	claveDe(slot, clave, sizeof(clave));
+	Nvs nvs(NOMBRE_ESPACIO);
+	if(!nvs.guardarBlob(clave, blob, largoBlob)){
+		return ResultadoPerfil::NVS_ERROR;
+	}
+
+	uint8_t verificado[BLOB_MAX] = {0};
+	size_t largoVerificado = sizeof(verificado);
+	if(!nvs.leerBlob(clave, verificado, &largoVerificado) || largoVerificado != largoBlob || memcmp(blob, verificado, largoBlob) != 0){
+		nvs.borrarClave(clave);
+		return ResultadoPerfil::NVS_ERROR;
+	}
+
+	snprintf(indice.nombres[slot], NOMBRE_MAX + 1, "%s", nombre);
+	indice.cantidad++;
+	if(!guardarIndice()){
+		indice.nombres[slot][0] = '\0';
+		indice.cantidad--;
+		nvs.borrarClave(clave);
+		return ResultadoPerfil::NVS_ERROR;
+	}
+	return ResultadoPerfil::OK;
+}
+
+ResultadoPerfil GestorPerfiles::cargar(const char* nombre, char* json, size_t max){
+	int slot = buscar(nombre);
+	if(slot < 0){
+		return ResultadoPerfil::NO_EXISTE;
+	}
+	char clave[8];
+	claveDe(slot, clave, sizeof(clave));
+	Nvs nvs(NOMBRE_ESPACIO);
+	size_t largo = sizeof(blob);
+	if(!nvs.leerBlob(clave, blob, &largo)){
+		return ResultadoPerfil::NVS_ERROR;
+	}
+	if(largo < sizeof(Cabecera)){
+		return ResultadoPerfil::NVS_ERROR;
+	}
+	Cabecera cabecera{};
+	memcpy(&cabecera, blob, sizeof(cabecera));
+	if(cabecera.magic != MAGIC_PERFIL || cabecera.version != VERSION || cabecera.largo > JSON_MAX){
+		return ResultadoPerfil::NVS_ERROR;
+	}
+	if(sizeof(Cabecera) + cabecera.largo > largo || !mismoNombre(cabecera.nombre, nombre)){
+		return ResultadoPerfil::NVS_ERROR;
+	}
+	if(json == nullptr || max <= cabecera.largo){
+		return ResultadoPerfil::JSON_GRANDE;
+	}
+	memcpy(json, blob + sizeof(cabecera), cabecera.largo);
+	json[cabecera.largo] = '\0';
+	return ResultadoPerfil::OK;
+}
+
+ResultadoPerfil GestorPerfiles::borrar(const char* nombre){
+	int slot = buscar(nombre);
+	if(slot < 0){
+		return ResultadoPerfil::NO_EXISTE;
+	}
+	char respaldo[NOMBRE_MAX + 1];
+	memcpy(respaldo, indice.nombres[slot], NOMBRE_MAX + 1);
+	indice.nombres[slot][0] = '\0';
+	indice.cantidad--;
+	if(!guardarIndice()){
+		memcpy(indice.nombres[slot], respaldo, NOMBRE_MAX + 1);
+		indice.cantidad++;
+		return ResultadoPerfil::NVS_ERROR;
+	}
+	char clave[8];
+	claveDe(slot, clave, sizeof(clave));
+	Nvs nvs(NOMBRE_ESPACIO);
+	nvs.borrarClave(clave);
+	return ResultadoPerfil::OK;
+}
+
+bool GestorPerfiles::existe(const char* nombre) const {
+	return buscar(nombre) >= 0;
+}
+
+
+==========================================
+FILE PATH: ./esp32-s3/components/almacenamiento/GestorPerfiles.h
+==========================================
+
+#ifndef GESTORPERFILES_H
+#define GESTORPERFILES_H
+
+#include <cstddef>
+#include <cstdint>
+
+enum class ResultadoPerfil : uint8_t {
+	OK,
+	NOMBRE_INVALIDO,
+	EXISTE,
+	LLENOS,
+	NO_EXISTE,
+	NVS_ERROR,
+	JSON_GRANDE,
+};
+
+class GestorPerfiles{
+	public:
+		static constexpr int MAX = 8;
+		static constexpr int NOMBRE_MAX = 24;
+		static constexpr int JSON_MAX = 2048;
+
+		bool begin();
+		int capacidad() const { return MAX; }
+		int usados() const { return indice.cantidad; }
+		int listar(char nombres[][NOMBRE_MAX + 1], int max) const;
+		ResultadoPerfil guardar(const char* nombre, const char* json);
+		ResultadoPerfil cargar(const char* nombre, char* json, size_t max);
+		ResultadoPerfil borrar(const char* nombre);
+		bool existe(const char* nombre) const;
+
+	private:
+		#pragma pack(push, 1)
+		struct Cabecera {
+			uint32_t magic;
+			uint16_t version;
+			uint16_t largo;
+			char nombre[NOMBRE_MAX + 1];
+		};
+		struct Indice {
+			uint32_t magic;
+			uint16_t version;
+			uint16_t cantidad;
+			char nombres[MAX][NOMBRE_MAX + 1];
+		};
+		#pragma pack(pop)
+
+		static constexpr uint32_t MAGIC_INDICE = 0x314E4449u;
+		static constexpr uint32_t MAGIC_PERFIL = 0x31465250u;
+		static constexpr uint16_t VERSION = 1;
+		static constexpr int BLOB_MAX = sizeof(Cabecera) + JSON_MAX;
+
+		Indice indice{};
+		uint8_t blob[BLOB_MAX] = {0};
+
+		bool cargarIndice();
+		bool guardarIndice();
+		int buscar(const char* nombre) const;
+		int libre() const;
+		static bool nombreValido(const char* nombre);
+		static bool mismoNombre(const char* a, const char* b);
+		static void claveDe(int slot, char* clave, size_t max);
+};
+
+#endif
+
+
+==========================================
+FILE PATH: ./esp32-s3/components/almacenamiento/Nvs.cpp
+==========================================
+
+#include "Nvs.h"
+#include "nvs.h"
+#include "nvs_flash.h"
+#include <cstdint>
+
+Nvs::Nvs(const char* _nameE){
+	nameE = _nameE;
+}
+
+void Nvs::guardar(const char* clave, int32_t valor){
+	nvs_handle_t nvs;
+
+	esp_err_t err = nvs_open_from_partition("configuracion", nameE, NVS_READWRITE, &nvs);
+	if(err == ESP_OK){
+		nvs_set_i32(nvs, clave, valor);
+		nvs_commit(nvs);
+		nvs_close(nvs);
+	}
+}
+
+int32_t Nvs::leer(const char* clave, int32_t valor){
+	nvs_handle_t nvs;
+
+	esp_err_t err = nvs_open_from_partition("configuracion", nameE, NVS_READWRITE, &nvs);
+	if(err == ESP_OK){
+		nvs_get_i32(nvs, clave, &valor);
+		nvs_close(nvs);
+	}
+	return valor;
+}
+
+void Nvs::guardarFloat(const char* clave, float valor){
+	nvs_handle_t nvs;
+	esp_err_t err = nvs_open_from_partition("configuracion", nameE, NVS_READWRITE, &nvs);
+	if(err == ESP_OK){
+		nvs_set_blob(nvs, clave, &valor, sizeof(float));
+		nvs_commit(nvs);
+		nvs_close(nvs);
+	}
+}
+
+float Nvs::leerFloat(const char* clave, float valor){
+	nvs_handle_t nvs;
+	esp_err_t err = nvs_open_from_partition("configuracion", nameE, NVS_READWRITE, &nvs);
+	if(err == ESP_OK){
+		size_t size = sizeof(float);
+		nvs_get_blob(nvs, clave, &valor, &size);
+		nvs_close(nvs);
+	}
+	return valor;
+}
+
+bool Nvs::guardarBlob(const char* clave, const void* datos, size_t largo){
+	if(clave == nullptr || datos == nullptr || largo == 0){
+		return false;
+	}
+	nvs_handle_t nvs;
+	esp_err_t err = nvs_open_from_partition("configuracion", nameE, NVS_READWRITE, &nvs);
+	if(err != ESP_OK){
+		return false;
+	}
+	err = nvs_set_blob(nvs, clave, datos, largo);
+	if(err == ESP_OK){
+		err = nvs_commit(nvs);
+	}
+	nvs_close(nvs);
+	return err == ESP_OK;
+}
+
+bool Nvs::leerBlob(const char* clave, void* datos, size_t* largo){
+	if(clave == nullptr || datos == nullptr || largo == nullptr){
+		return false;
+	}
+	nvs_handle_t nvs;
+	esp_err_t err = nvs_open_from_partition("configuracion", nameE, NVS_READONLY, &nvs);
+	if(err != ESP_OK){
+		return false;
+	}
+	size_t tam = *largo;
+	err = nvs_get_blob(nvs, clave, datos, &tam);
+	nvs_close(nvs);
+	if(err != ESP_OK){
+		return false;
+	}
+	*largo = tam;
+	return true;
+}
+
+bool Nvs::borrarClave(const char* clave){
+	if(clave == nullptr){
+		return false;
+	}
+	nvs_handle_t nvs;
+	esp_err_t err = nvs_open_from_partition("configuracion", nameE, NVS_READWRITE, &nvs);
+	if(err != ESP_OK){
+		return false;
+	}
+	err = nvs_erase_key(nvs, clave);
+	if(err == ESP_OK){
+		err = nvs_commit(nvs);
+	}
+	nvs_close(nvs);
+	return err == ESP_OK;
+}
+
+
+==========================================
+FILE PATH: ./esp32-s3/components/almacenamiento/Nvs.h
+==========================================
+
+#ifndef NVS_H
+#define NVS_H
+
+#include <cstddef>
+#include <cstdint>
+
+class Nvs{
+	private:
+		const char* nameE;
+	public:
+		Nvs(const char* _nameE);
+		void guardar(const char* clave, int32_t valor);
+		int32_t leer(const char* clave, int32_t valor);
+		void guardarFloat(const char* clave, float valor);
+		float leerFloat(const char* clave, float valor);
+		bool guardarBlob(const char* clave, const void* datos, size_t largo);
+		bool leerBlob(const char* clave, void* datos, size_t* largo);
+		bool borrarClave(const char* clave);
+};
+
+#endif
+
+
+==========================================
+FILE PATH: ./esp32-s3/components/comunicaciones/ConfiguracionRobot.cpp
+==========================================
+
+#include "ConfiguracionRobot.h"
+#include "Nvs.h"
+#include "configuracion.h"
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+
+static ConfiguracionResultado fallo(const char* codigo, const char* campo, const char* mensaje){
+	ConfiguracionResultado r;
+	r.ok = false;
+	snprintf(r.codigo, sizeof(r.codigo), "%s", codigo != nullptr ? codigo : "");
+	snprintf(r.campo, sizeof(r.campo), "%s", campo != nullptr ? campo : "");
+	snprintf(r.mensaje, sizeof(r.mensaje), "%s", mensaje != nullptr ? mensaje : "");
+	return r;
+}
+
+static bool verificarClaves(cJSON* obj, const char* const* permitidas, size_t cantidad, const char* prefijo, ConfiguracionResultado* res){
+	for(cJSON* it = obj->child; it != nullptr; it = it->next){
+		if(it->string == nullptr){
+			continue;
+		}
+		bool permitida = false;
+		for(size_t i = 0; i < cantidad; i++){
+			if(strcmp(it->string, permitidas[i]) == 0){
+				permitida = true;
+				break;
+			}
+		}
+		if(!permitida){
+			char campo[64];
+			snprintf(campo, sizeof(campo), "%s.%s", prefijo, it->string);
+			*res = fallo("CLAVE_DESCONOCIDA", campo, "clave no reconocida");
+			return false;
+		}
+	}
+	return true;
+}
+
+static int leerEntero(cJSON* grupo, const char* clave, int minimo, int maximo, int* destino, const char* prefijo, ConfiguracionResultado* res){
+	cJSON* item = cJSON_GetObjectItemCaseSensitive(grupo, clave);
+	if(item == nullptr){
+		return 0;
+	}
+	char campo[64];
+	snprintf(campo, sizeof(campo), "%s.%s", prefijo, clave);
+	if(!cJSON_IsNumber(item) || item->valuedouble != (double)item->valueint){
+		*res = fallo("TIPO_INVALIDO", campo, "se esperaba un entero");
+		return -1;
+	}
+	int valor = item->valueint;
+	if(valor < minimo || valor > maximo){
+		char mensaje[48];
+		snprintf(mensaje, sizeof(mensaje), "rango %d..%d", minimo, maximo);
+		*res = fallo("FUERA_DE_RANGO", campo, mensaje);
+		return -1;
+	}
+	*destino = valor;
+	return 1;
+}
+
+static int leerMotor(cJSON* motores, const char* nombre, int* izq, int* der, uint32_t* mascara, uint32_t bitIzq, uint32_t bitDer, ConfiguracionResultado* res){
+	cJSON* grupo = cJSON_GetObjectItemCaseSensitive(motores, nombre);
+	if(grupo == nullptr){
+		return 0;
+	}
+	char prefijo[48];
+	snprintf(prefijo, sizeof(prefijo), "payload.motores.%s", nombre);
+	if(!cJSON_IsObject(grupo)){
+		*res = fallo("TIPO_INVALIDO", prefijo, "se esperaba un objeto");
+		return -1;
+	}
+	static const char* const claves[] = {"izq", "der"};
+	if(!verificarClaves(grupo, claves, 2, prefijo, res)){
+		return -1;
+	}
+	int estadoIzq = leerEntero(grupo, "izq", -1023, 1023, izq, prefijo, res);
+	if(estadoIzq < 0){
+		return -1;
+	}
+	int estadoDer = leerEntero(grupo, "der", -1023, 1023, der, prefijo, res);
+	if(estadoDer < 0){
+		return -1;
+	}
+	if(estadoIzq != 0){
+		*mascara |= bitIzq;
+	}
+	if(estadoDer != 0){
+		*mascara |= bitDer;
+	}
+	return (estadoIzq != 0 || estadoDer != 0) ? 1 : 0;
+}
+
+ConfiguracionResultado configuracionValidar(cJSON* payload, ConfiguracionSolicitud* salida){
+	ConfiguracionResultado res;
+	if(payload == nullptr || !cJSON_IsObject(payload)){
+		return fallo("PAYLOAD_INVALIDO", "payload", "se esperaba un objeto");
+	}
+
+	static const char* const grupos[] = {"motores", "tiempos", "sensores", "sistema"};
+	if(!verificarClaves(payload, grupos, 4, "payload", &res)){
+		return res;
+	}
+
+	cJSON* motores = cJSON_GetObjectItemCaseSensitive(payload, "motores");
+	if(motores != nullptr){
+		if(!cJSON_IsObject(motores)){
+			return fallo("TIPO_INVALIDO", "payload.motores", "se esperaba un objeto");
+		}
+		static const char* const claves[] = {"normal", "ataque", "pronunciado", "maximo", "giro"};
+		if(!verificarClaves(motores, claves, 5, "payload.motores", &res)){
+			return res;
+		}
+		int estado = leerMotor(motores, "normal", &salida->valores.normalI, &salida->valores.normalD, &salida->mascara, CFG_MOTOR_NORMAL_I, CFG_MOTOR_NORMAL_D, &res);
+		if(estado < 0){
+			return res;
+		}
+		estado = leerMotor(motores, "ataque", &salida->valores.ataqueI, &salida->valores.ataqueD, &salida->mascara, CFG_MOTOR_ATAQUE_I, CFG_MOTOR_ATAQUE_D, &res);
+		if(estado < 0){
+			return res;
+		}
+		estado = leerMotor(motores, "pronunciado", &salida->valores.pronI, &salida->valores.pronD, &salida->mascara, CFG_MOTOR_PRON_I, CFG_MOTOR_PRON_D, &res);
+		if(estado < 0){
+			return res;
+		}
+		estado = leerMotor(motores, "maximo", &salida->valores.maxI, &salida->valores.maxD, &salida->mascara, CFG_MOTOR_MAX_I, CFG_MOTOR_MAX_D, &res);
+		if(estado < 0){
+			return res;
+		}
+		estado = leerMotor(motores, "giro", &salida->valores.giroI, &salida->valores.giroD, &salida->mascara, CFG_MOTOR_GIRO_I, CFG_MOTOR_GIRO_D, &res);
+		if(estado < 0){
+			return res;
+		}
+	}
+
+	cJSON* tiempos = cJSON_GetObjectItemCaseSensitive(payload, "tiempos");
+	if(tiempos != nullptr){
+		if(!cJSON_IsObject(tiempos)){
+			return fallo("TIPO_INVALIDO", "payload.tiempos", "se esperaba un objeto");
+		}
+		static const char* const claves[] = {"tof_corto_plazo", "tof_largo_plazo", "retroceso", "recta_star", "giro_star"};
+		if(!verificarClaves(tiempos, claves, 5, "payload.tiempos", &res)){
+			return res;
+		}
+		struct Tiempo {
+			const char* clave;
+			int minimo;
+			int maximo;
+			int* destino;
+			uint32_t bit;
+		};
+		Tiempo items[] = {
+			{"tof_corto_plazo", 0, 5000, &salida->valores.tiempoCorto, CFG_TIEMPO_CORTO},
+			{"tof_largo_plazo", 0, 20000, &salida->valores.tiempoLargo, CFG_TIEMPO_LARGO},
+			{"retroceso", 100, 1500, &salida->valores.tiempoRetro, CFG_TIEMPO_RETRO},
+			{"recta_star", 0, 20000, &salida->valores.tiempoRecta, CFG_TIEMPO_RECTA},
+			{"giro_star", 0, 20000, &salida->valores.tiempoGiro, CFG_TIEMPO_GIRO},
+		};
+		for(const Tiempo& item : items){
+			int estado = leerEntero(tiempos, item.clave, item.minimo, item.maximo, item.destino, "payload.tiempos", &res);
+			if(estado < 0){
+				return res;
+			}
+			if(estado != 0){
+				salida->mascara |= item.bit;
+			}
+		}
+	}
+
+	cJSON* sensores = cJSON_GetObjectItemCaseSensitive(payload, "sensores");
+	if(sensores != nullptr){
+		if(!cJSON_IsObject(sensores)){
+			return fallo("TIPO_INVALIDO", "payload.sensores", "se esperaba un objeto");
+		}
+		static const char* const claves[] = {"dist_max_mm", "umbral_color"};
+		if(!verificarClaves(sensores, claves, 2, "payload.sensores", &res)){
+			return res;
+		}
+		int estado = leerEntero(sensores, "dist_max_mm", 100, 4000, &salida->valores.distMax, "payload.sensores", &res);
+		if(estado < 0){
+			return res;
+		}
+		if(estado != 0){
+			salida->mascara |= CFG_SENSOR_DIST_MAX;
+		}
+		estado = leerEntero(sensores, "umbral_color", 0, 4095, &salida->valores.umbral, "payload.sensores", &res);
+		if(estado < 0){
+			return res;
+		}
+		if(estado != 0){
+			salida->mascara |= CFG_SENSOR_UMBRAL;
+		}
+	}
+
+	cJSON* sistema = cJSON_GetObjectItemCaseSensitive(payload, "sistema");
+	if(sistema != nullptr){
+		if(!cJSON_IsObject(sistema)){
+			return fallo("TIPO_INVALIDO", "payload.sistema", "se esperaba un objeto");
+		}
+		static const char* const claves[] = {"modo", "monitor", "estrategia"};
+		if(!verificarClaves(sistema, claves, 3, "payload.sistema", &res)){
+			return res;
+		}
+		int estado = leerEntero(sistema, "modo", 0, 1, &salida->valores.modo, "payload.sistema", &res);
+		if(estado < 0){
+			return res;
+		}
+		if(estado != 0){
+			salida->mascara |= CFG_SISTEMA_MODO;
+		}
+		estado = leerEntero(sistema, "monitor", 0, 3, &salida->valores.monitor, "payload.sistema", &res);
+		if(estado < 0){
+			return res;
+		}
+		if(estado != 0){
+			salida->mascara |= CFG_SISTEMA_MONITOR;
+		}
+		estado = leerEntero(sistema, "estrategia", 0, 1, &salida->valores.estrategia, "payload.sistema", &res);
+		if(estado < 0){
+			return res;
+		}
+		if(estado != 0){
+			salida->mascara |= CFG_SISTEMA_ESTRATEGIA;
+		}
+	}
+
+	if(salida->mascara == 0){
+		return fallo("SIN_CAMBIOS", "", "no se envio ningun campo");
+	}
+	return res;
+}
+
+static bool guardarVerificar(Nvs& nvs, const char* clave, int valor){
+	nvs.guardar(clave, valor);
+	return nvs.leer(clave, -999999) == valor;
+}
+
+bool configuracionGuardar(const ConfiguracionSolicitud& solicitud){
+	bool ok = true;
+	Nvs vel("motores");
+	Nvs tie("tiempos");
+	Nvs sen("sensores");
+	Nvs sis("sistema");
+	const ConfiguracionValores& v = solicitud.valores;
+	const uint32_t m = solicitud.mascara;
+
+	if(m & CFG_MOTOR_NORMAL_I){ ok = guardarVerificar(vel, "velocidad_nI", v.normalI) && ok; }
+	if(m & CFG_MOTOR_NORMAL_D){ ok = guardarVerificar(vel, "velocidad_nD", v.normalD) && ok; }
+	if(m & CFG_MOTOR_ATAQUE_I){ ok = guardarVerificar(vel, "velocidad_aI", v.ataqueI) && ok; }
+	if(m & CFG_MOTOR_ATAQUE_D){ ok = guardarVerificar(vel, "velocidad_aD", v.ataqueD) && ok; }
+	if(m & CFG_MOTOR_PRON_I){ ok = guardarVerificar(vel, "velocidad_pI", v.pronI) && ok; }
+	if(m & CFG_MOTOR_PRON_D){ ok = guardarVerificar(vel, "velocidad_pD", v.pronD) && ok; }
+	if(m & CFG_MOTOR_MAX_I){ ok = guardarVerificar(vel, "velocidad_mI", v.maxI) && ok; }
+	if(m & CFG_MOTOR_MAX_D){ ok = guardarVerificar(vel, "velocidad_mD", v.maxD) && ok; }
+	if(m & CFG_MOTOR_GIRO_I){ ok = guardarVerificar(vel, "velocidad_gI", v.giroI) && ok; }
+	if(m & CFG_MOTOR_GIRO_D){ ok = guardarVerificar(vel, "velocidad_gD", v.giroD) && ok; }
+
+	if(m & CFG_TIEMPO_CORTO){ ok = guardarVerificar(tie, "tof_corto_plazo", v.tiempoCorto) && ok; }
+	if(m & CFG_TIEMPO_LARGO){ ok = guardarVerificar(tie, "tof_largo_plazo", v.tiempoLargo) && ok; }
+	if(m & CFG_TIEMPO_RETRO){ ok = guardarVerificar(tie, "retroceso", v.tiempoRetro) && ok; }
+	if(m & CFG_TIEMPO_RECTA){ ok = guardarVerificar(tie, "recta_star", v.tiempoRecta) && ok; }
+	if(m & CFG_TIEMPO_GIRO){ ok = guardarVerificar(tie, "giro_star", v.tiempoGiro) && ok; }
+
+	if(m & CFG_SENSOR_DIST_MAX){ ok = guardarVerificar(sen, "dist_max_mm", v.distMax) && ok; }
+	if(m & CFG_SENSOR_UMBRAL){ ok = guardarVerificar(sen, "umbral_color", v.umbral) && ok; }
+
+	if(m & CFG_SISTEMA_MODO){ ok = guardarVerificar(sis, "modo", v.modo) && ok; }
+	if(m & CFG_SISTEMA_MONITOR){ ok = guardarVerificar(sis, "monitor", v.monitor) && ok; }
+	if(m & CFG_SISTEMA_ESTRATEGIA){ ok = guardarVerificar(sis, "estrategia", v.estrategia) && ok; }
+
+	return ok;
+}
+
+static void agregarMotor(cJSON* motores, const char* nombre, int izq, int der){
+	cJSON* grupo = cJSON_AddObjectToObject(motores, nombre);
+	cJSON_AddNumberToObject(grupo, "izq", izq);
+	cJSON_AddNumberToObject(grupo, "der", der);
+}
+
+bool configuracionSerializarPerfil(const ConfiguracionValores& v, char* destino, size_t max){
+	if(destino == nullptr || max == 0){
+		return false;
+	}
+	cJSON* raiz = cJSON_CreateObject();
+	if(raiz == nullptr){
+		return false;
+	}
+	cJSON* motores = cJSON_AddObjectToObject(raiz, "motores");
+	agregarMotor(motores, "normal", v.normalI, v.normalD);
+	agregarMotor(motores, "ataque", v.ataqueI, v.ataqueD);
+	agregarMotor(motores, "pronunciado", v.pronI, v.pronD);
+	agregarMotor(motores, "maximo", v.maxI, v.maxD);
+	agregarMotor(motores, "giro", v.giroI, v.giroD);
+
+	cJSON* tiempos = cJSON_AddObjectToObject(raiz, "tiempos");
+	cJSON_AddNumberToObject(tiempos, "tof_corto_plazo", v.tiempoCorto);
+	cJSON_AddNumberToObject(tiempos, "tof_largo_plazo", v.tiempoLargo);
+	cJSON_AddNumberToObject(tiempos, "retroceso", v.tiempoRetro);
+	cJSON_AddNumberToObject(tiempos, "recta_star", v.tiempoRecta);
+	cJSON_AddNumberToObject(tiempos, "giro_star", v.tiempoGiro);
+
+	cJSON* sensores = cJSON_AddObjectToObject(raiz, "sensores");
+	cJSON_AddNumberToObject(sensores, "dist_max_mm", v.distMax);
+	cJSON_AddNumberToObject(sensores, "umbral_color", v.umbral);
+
+	cJSON* sistema = cJSON_AddObjectToObject(raiz, "sistema");
+	cJSON_AddNumberToObject(sistema, "monitor", v.monitor);
+	cJSON_AddNumberToObject(sistema, "estrategia", v.estrategia);
+
+	char* texto = cJSON_PrintUnformatted(raiz);
+	cJSON_Delete(raiz);
+	if(texto == nullptr){
+		return false;
+	}
+	size_t largo = strlen(texto);
+	bool ok = largo < max;
+	if(ok){
+		memcpy(destino, texto, largo + 1);
+	}
+	free(texto);
+	return ok;
+}
+
+void configuracionPublicarSnapshot(cJSON* raiz){
+	if(raiz == nullptr){
+		return;
+	}
+	Nvs vel("motores");
+	Nvs tie("tiempos");
+	Nvs sen("sensores");
+	Nvs sis("sistema");
+
+	cJSON* motores = cJSON_AddObjectToObject(raiz, "motores");
+	agregarMotor(motores, "normal", vel.leer("velocidad_nI", 700), vel.leer("velocidad_nD", 700));
+	agregarMotor(motores, "ataque", vel.leer("velocidad_aI", 950), vel.leer("velocidad_aD", 800));
+	agregarMotor(motores, "pronunciado", vel.leer("velocidad_pI", 950), vel.leer("velocidad_pD", 600));
+	agregarMotor(motores, "maximo", vel.leer("velocidad_mI", 1023), vel.leer("velocidad_mD", 1023));
+	agregarMotor(motores, "giro", vel.leer("velocidad_gI", 950), vel.leer("velocidad_gD", -800));
+
+	cJSON* tiempos = cJSON_AddObjectToObject(raiz, "tiempos");
+	cJSON_AddNumberToObject(tiempos, "tof_corto_plazo", tie.leer("tof_corto_plazo", 250));
+	cJSON_AddNumberToObject(tiempos, "tof_largo_plazo", tie.leer("tof_largo_plazo", 2000));
+	cJSON_AddNumberToObject(tiempos, "retroceso", tie.leer("retroceso", 1000));
+	cJSON_AddNumberToObject(tiempos, "recta_star", tie.leer("recta_star", 2000));
+	cJSON_AddNumberToObject(tiempos, "giro_star", tie.leer("giro_star", 500));
+
+	cJSON* sensores = cJSON_AddObjectToObject(raiz, "sensores");
+	cJSON_AddNumberToObject(sensores, "dist_max_mm", sen.leer("dist_max_mm", maxd));
+	cJSON_AddNumberToObject(sensores, "umbral_color", sen.leer("umbral_color", 1000));
+	cJSON* dirs = cJSON_AddArrayToObject(sensores, "dir");
+	for(int i = 0; i < 6; i++){
+		cJSON_AddItemToArray(dirs, cJSON_CreateNumber(dir[i]));
+	}
+
+	cJSON* sistema = cJSON_AddObjectToObject(raiz, "sistema");
+	cJSON_AddNumberToObject(sistema, "modo", sis.leer("modo", 0));
+	cJSON_AddNumberToObject(sistema, "monitor", sis.leer("monitor", 2));
+	cJSON_AddNumberToObject(sistema, "estrategia", sis.leer("estrategia", 0));
+}
+
+
+==========================================
+FILE PATH: ./esp32-s3/components/comunicaciones/ConfiguracionRobot.h
+==========================================
+
+#ifndef CONFIGURACIONROBOT_H
+#define CONFIGURACIONROBOT_H
+
+#include <cstddef>
+#include <cstdint>
+#include "cJSON.h"
+
+enum : uint32_t {
+	CFG_MOTOR_NORMAL_I = 1u << 0,
+	CFG_MOTOR_NORMAL_D = 1u << 1,
+	CFG_MOTOR_ATAQUE_I = 1u << 2,
+	CFG_MOTOR_ATAQUE_D = 1u << 3,
+	CFG_MOTOR_PRON_I = 1u << 4,
+	CFG_MOTOR_PRON_D = 1u << 5,
+	CFG_MOTOR_MAX_I = 1u << 6,
+	CFG_MOTOR_MAX_D = 1u << 7,
+	CFG_MOTOR_GIRO_I = 1u << 8,
+	CFG_MOTOR_GIRO_D = 1u << 9,
+	CFG_TIEMPO_CORTO = 1u << 10,
+	CFG_TIEMPO_LARGO = 1u << 11,
+	CFG_TIEMPO_RETRO = 1u << 12,
+	CFG_TIEMPO_RECTA = 1u << 13,
+	CFG_TIEMPO_GIRO = 1u << 14,
+	CFG_SENSOR_DIST_MAX = 1u << 15,
+	CFG_SENSOR_UMBRAL = 1u << 16,
+	CFG_SISTEMA_MODO = 1u << 17,
+	CFG_SISTEMA_MONITOR = 1u << 18,
+	CFG_SISTEMA_ESTRATEGIA = 1u << 19,
+};
+
+constexpr uint32_t CFG_MASCARA_PERFIL = ((1u << 20) - 1u) & ~CFG_SISTEMA_MODO;
+
+struct ConfiguracionValores {
+	int normalI = 700;
+	int normalD = 700;
+	int ataqueI = 950;
+	int ataqueD = 800;
+	int pronI = 950;
+	int pronD = 600;
+	int maxI = 1023;
+	int maxD = 1023;
+	int giroI = 950;
+	int giroD = -800;
+	int tiempoCorto = 250;
+	int tiempoLargo = 2000;
+	int tiempoRetro = 1000;
+	int tiempoRecta = 2000;
+	int tiempoGiro = 500;
+	int distMax = 2000;
+	int umbral = 1000;
+	int modo = 0;
+	int monitor = 2;
+	int estrategia = 0;
+};
+
+struct ConfiguracionSolicitud {
+	int fd = -1;
+	char requestId[32] = {0};
+	uint32_t mascara = 0;
+	ConfiguracionValores valores;
+};
+
+struct ConfiguracionResultado {
+	bool ok = true;
+	char codigo[24] = {0};
+	char campo[64] = {0};
+	char mensaje[96] = {0};
+};
+
+ConfiguracionResultado configuracionValidar(cJSON* payload, ConfiguracionSolicitud* salida);
+bool configuracionGuardar(const ConfiguracionSolicitud& solicitud);
+void configuracionPublicarSnapshot(cJSON* raiz);
+bool configuracionSerializarPerfil(const ConfiguracionValores& valores, char* destino, size_t max);
+
+#endif
+
+
+==========================================
 FILE PATH: ./esp32-s3/components/comunicaciones/Mqtt.cpp
 ==========================================
 
 #include "Mqtt.h"
 #include "Ota.h"
 #include "Nvs.h"
+#include "Sincronizacion.h"
 #include "esp_event_base.h"
 #include "mqtt_client.h"
 #include "esp_log.h"
@@ -43,6 +1407,12 @@ FILE PATH: ./esp32-s3/components/comunicaciones/Mqtt.cpp
 #include <cstdint>
 
 static const char *TAG = "MQTT";
+
+Mqtt::Mqtt() :
+	cliente(nullptr),
+	conectado(false),
+	sync(nullptr)
+{}
 
 void Mqtt::begin(){
 	//se configura
@@ -72,11 +1442,14 @@ void Mqtt::evento(void* arg, esp_event_base_t base, int32_t id, void* data){
 	switch((esp_mqtt_event_id_t)id){
 		case MQTT_EVENT_CONNECTED:
 			ESP_LOGI(TAG, "mqtt exitoso");
+			self->conectado = true;
 			esp_mqtt_client_subscribe(self->cliente, "robot/ota", 1);
 			esp_mqtt_client_subscribe(self->cliente, "robot/conf", 1);
+			esp_mqtt_client_subscribe(self->cliente, "robot/sync/ack", 1);
 			self->pub("", "robot/ota/log", 1, 0);
 			break;
 		case MQTT_EVENT_DISCONNECTED:
+			self->conectado = false;
 			ESP_LOGE(TAG, "mqtt se desconecto");
 			break;
 		case MQTT_EVENT_DATA:
@@ -98,6 +1471,10 @@ void Mqtt::evento(void* arg, esp_event_base_t base, int32_t id, void* data){
 			}else if(strncmp(event->topic, "robot/conf", event->topic_len) == 0){
 				//se recibe y establece la configuracion enviada por un json
 				self->configuracion_json(event);
+			}else if(event->topic_len == 14 && strncmp(event->topic, "robot/sync/ack", 14) == 0){
+				if(self->sync != nullptr){
+					self->sync->encolarAck(event->data, event->data_len);
+				}
 			}
 			break;
 		case MQTT_EVENT_ERROR:
@@ -110,7 +1487,17 @@ void Mqtt::evento(void* arg, esp_event_base_t base, int32_t id, void* data){
 
 }
 void Mqtt::pub(const char* men, const char* top, int q, int r){
-	esp_mqtt_client_publish(cliente, top, men, 0, q, r);
+	if(cliente != nullptr){
+		esp_mqtt_client_publish(cliente, top, men, 0, q, r);
+	}
+}
+
+bool Mqtt::pubBin(const void* datos, size_t largo, const char* top, int q, int r){
+	if(cliente == nullptr || datos == nullptr || top == nullptr){
+		return false;
+	}
+	int id = esp_mqtt_client_publish(cliente, top, (const char*)datos, largo, q, r);
+	return id >= 0;
 }
 
 //metodo para extraer el resto de configuraciones del json para guardarlas en la Nvs
@@ -245,6 +1632,7 @@ FILE PATH: ./esp32-s3/components/comunicaciones/Mqtt.h
 
 #include "esp_event_base.h"
 #include "mqtt_client.h"
+#include <cstddef>
 #include <cstdint>
 #include "cJSON.h"
 
@@ -252,9 +1640,13 @@ FILE PATH: ./esp32-s3/components/comunicaciones/Mqtt.h
 #define USUARIO CONFIG_MQTT_USER
 #define PASSWORD CONFIG_MQTT_PASSWORD
 
+class Sincronizacion;
+
 class Mqtt{
 	private:
 		esp_mqtt_client_handle_t cliente;
+		volatile bool conectado;
+		Sincronizacion* sync;
 
 		static void evento(void* arg, esp_event_base_t base, int32_t id, void* data);
 		void configuracion_json(esp_mqtt_event_handle_t evento);
@@ -263,9 +1655,13 @@ class Mqtt{
 		void extraerM(cJSON *padre, const char* item, const char* clave1, const char* clave2);
 
 	public:
+		Mqtt();
 		void begin();
 		void pub(const char* men, const char* top, int q, int r);
-	};
+		bool pubBin(const void* datos, size_t largo, const char* top, int q, int r);
+		bool getConectado() const { return conectado; }
+		void setSincronizacion(Sincronizacion* s) { sync = s; }
+};
 
 #endif
 
@@ -382,6 +1778,1328 @@ class Ota{
 
 
 ==========================================
+FILE PATH: ./esp32-s3/components/comunicaciones/ServidorWeb.cpp
+==========================================
+
+#include "ServidorWeb.h"
+#include "ConfiguracionRobot.h"
+#include "esp_log.h"
+#include "esp_system.h"
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+
+extern "C" {
+extern const uint8_t robot_html_start[] asm("_binary_robot_html_start");
+extern const uint8_t robot_html_end[] asm("_binary_robot_html_end");
+extern const uint8_t robot_css_start[] asm("_binary_robot_css_start");
+extern const uint8_t robot_css_end[] asm("_binary_robot_css_end");
+extern const uint8_t robot_js_start[] asm("_binary_robot_js_start");
+extern const uint8_t robot_js_end[] asm("_binary_robot_js_end");
+}
+
+#define BANDERA_INICIO (1u << 0)
+#define BANDERA_EVASION (1u << 1)
+#define BANDERA_STOP (1u << 2)
+#define MAX_CLIENTES 2
+#define WS_MAX WEB_COMANDO_MAX
+
+static const char* TAG = "web";
+
+ServidorWeb::ServidorWeb(Telemetria* t, RegistroCombate* r, Almacenamiento* a, MaquinaEstados* m, Wifi* w, int _modo, Sincronizacion* _sync):
+	servidor(nullptr),
+	muxEnvio(nullptr),
+	clientes{-1, -1},
+	tm(t),
+	reg(r),
+	alm(a),
+	me(m),
+	wi(w),
+	sync(_sync),
+	modo(_modo)
+{}
+
+static esp_err_t servir(httpd_req_t* req, const uint8_t* inicio, const uint8_t* fin, const char* tipo){
+	size_t len = (size_t)(fin - inicio);
+	httpd_resp_set_type(req, tipo);
+	httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+	return httpd_resp_send(req, (const char*)inicio, len);
+}
+
+esp_err_t ServidorWeb::manejadorHttp(httpd_req_t* req){
+	if(strcmp(req->uri, "/") == 0 || strcmp(req->uri, "/index.html") == 0){
+		return servir(req, robot_html_start, robot_html_end, "text/html");
+	}
+	if(strcmp(req->uri, "/robot.css") == 0){
+		return servir(req, robot_css_start, robot_css_end, "text/css");
+	}
+	if(strcmp(req->uri, "/robot.js") == 0){
+		return servir(req, robot_js_start, robot_js_end, "application/javascript");
+	}
+	httpd_resp_send_err(req, HTTPD_404_NOT_FOUND, "no encontrado");
+	return ESP_OK;
+}
+
+bool ServidorWeb::agregarCliente(int fd){
+	portENTER_CRITICAL(&muxClientes);
+	for(int i = 0; i < MAX_CLIENTES; i++){
+		if(clientes[i] == fd){
+			portEXIT_CRITICAL(&muxClientes);
+			return false;
+		}
+	}
+	for(int i = 0; i < MAX_CLIENTES; i++){
+		if(clientes[i] < 0){
+			clientes[i] = fd;
+			portEXIT_CRITICAL(&muxClientes);
+			return true;
+		}
+	}
+	portEXIT_CRITICAL(&muxClientes);
+	return false;
+}
+
+void ServidorWeb::quitarCliente(int fd){
+	portENTER_CRITICAL(&muxClientes);
+	for(int i = 0; i < MAX_CLIENTES; i++){
+		if(clientes[i] == fd){
+			clientes[i] = -1;
+		}
+	}
+	portEXIT_CRITICAL(&muxClientes);
+}
+
+bool ServidorWeb::encolarComando(int fd, const uint8_t* datos, size_t largo){
+	if(colaComandos == nullptr || datos == nullptr || largo > WEB_COMANDO_MAX){
+		return false;
+	}
+	ComandoEntrante cmd;
+	cmd.fd = fd;
+	cmd.largo = (uint16_t)largo;
+	memcpy(cmd.texto, datos, largo);
+	cmd.texto[largo] = '\0';
+	return xQueueSend(colaComandos, &cmd, 0) == pdTRUE;
+}
+
+static void leerRequestId(cJSON* raiz, char* destino, size_t largo){
+	destino[0] = '\0';
+	cJSON* item = cJSON_GetObjectItemCaseSensitive(raiz, "request_id");
+	if(cJSON_IsString(item) && item->valuestring != nullptr){
+		snprintf(destino, largo, "%s", item->valuestring);
+	}else if(cJSON_IsNumber(item)){
+		snprintf(destino, largo, "%.0f", item->valuedouble);
+	}
+}
+
+void ServidorWeb::enviarAck(int fd, const char* requestId, const char* comando, const char* resultado, bool reboot, const int16_t* pwm){
+	cJSON* raiz = cJSON_CreateObject();
+	if(raiz == nullptr){
+		return;
+	}
+	cJSON_AddStringToObject(raiz, "type", "ACK");
+	if(requestId != nullptr && requestId[0] != '\0'){
+		cJSON_AddStringToObject(raiz, "request_id", requestId);
+	}
+	cJSON_AddStringToObject(raiz, "command", comando != nullptr ? comando : "");
+	cJSON_AddStringToObject(raiz, "result", resultado != nullptr ? resultado : "");
+	cJSON_AddBoolToObject(raiz, "reboot", reboot);
+	if(pwm != nullptr){
+		cJSON* objetivos = cJSON_AddArrayToObject(raiz, "pwm_objetivo");
+		cJSON_AddItemToArray(objetivos, cJSON_CreateNumber(pwm[0]));
+		cJSON_AddItemToArray(objetivos, cJSON_CreateNumber(pwm[1]));
+	}
+	enviar(raiz, fd);
+}
+
+void ServidorWeb::enviarError(int fd, const char* requestId, const char* comando, const char* codigo, const char* campo, const char* mensaje){
+	cJSON* raiz = cJSON_CreateObject();
+	if(raiz == nullptr){
+		return;
+	}
+	cJSON_AddStringToObject(raiz, "type", "ERROR");
+	if(requestId != nullptr && requestId[0] != '\0'){
+		cJSON_AddStringToObject(raiz, "request_id", requestId);
+	}
+	cJSON_AddStringToObject(raiz, "command", comando != nullptr ? comando : "");
+	cJSON_AddStringToObject(raiz, "code", codigo != nullptr ? codigo : "");
+	if(campo != nullptr && campo[0] != '\0'){
+		cJSON_AddStringToObject(raiz, "field", campo);
+	}
+	cJSON_AddStringToObject(raiz, "message", mensaje != nullptr ? mensaje : "");
+	enviar(raiz, fd);
+}
+
+static void limpiarNombre(const char* origen, char* destino, size_t max){
+	if(destino == nullptr || max == 0){
+		return;
+	}
+	destino[0] = '\0';
+	if(origen == nullptr){
+		return;
+	}
+	while(*origen == ' ' || *origen == '\t'){
+		origen++;
+	}
+	size_t largo = strlen(origen);
+	while(largo > 0 && (origen[largo - 1] == ' ' || origen[largo - 1] == '\t')){
+		largo--;
+	}
+	if(largo >= max){
+		largo = max - 1;
+	}
+	memcpy(destino, origen, largo);
+	destino[largo] = '\0';
+}
+
+static bool leerNombre(cJSON* raiz, char* destino, size_t max){
+	cJSON* item = cJSON_GetObjectItemCaseSensitive(raiz, "name");
+	if(!cJSON_IsString(item) || item->valuestring == nullptr){
+		return false;
+	}
+	limpiarNombre(item->valuestring, destino, max);
+	return destino[0] != '\0';
+}
+
+static const char* estadoSyncTexto(uint8_t estado){
+	switch((EstadoSync)estado){
+		case EstadoSync::IDLE: return "IDLE";
+		case EstadoSync::PUBLICANDO: return "PUBLICANDO";
+		case EstadoSync::ESPERANDO_ACK: return "ESPERANDO_ACK";
+		case EstadoSync::BORRANDO: return "BORRANDO";
+		case EstadoSync::COMPLETO: return "COMPLETO";
+		case EstadoSync::ERROR: return "ERROR";
+	}
+	return "IDLE";
+}
+
+static const char* codigoPerfil(ResultadoPerfil resultado){
+	switch(resultado){
+		case ResultadoPerfil::OK: return "OK";
+		case ResultadoPerfil::NOMBRE_INVALIDO: return "NOMBRE_INVALIDO";
+		case ResultadoPerfil::EXISTE: return "PERFIL_EXISTE";
+		case ResultadoPerfil::LLENOS: return "PERFILES_LLENOS";
+		case ResultadoPerfil::NO_EXISTE: return "PERFIL_NO_EXISTE";
+		case ResultadoPerfil::NVS_ERROR: return "NVS_FALLO";
+		case ResultadoPerfil::JSON_GRANDE: return "JSON_GRANDE";
+	}
+	return "NVS_FALLO";
+}
+
+bool ServidorWeb::encolarPerfil(const SolicitudPerfil& solicitud){
+	if(colaPerfiles == nullptr){
+		return false;
+	}
+	return xQueueSend(colaPerfiles, &solicitud, 0) == pdTRUE;
+}
+
+void ServidorWeb::procesarComando(const ComandoEntrante& cmd){
+	cJSON* raiz = cJSON_Parse(cmd.texto);
+	if(raiz == nullptr){
+		enviarError(cmd.fd, "", "", "JSON_INVALIDO", "", "no se pudo interpretar");
+		return;
+	}
+	char requestId[32];
+	leerRequestId(raiz, requestId, sizeof(requestId));
+	cJSON* tipo = cJSON_GetObjectItemCaseSensitive(raiz, "type");
+	if(!cJSON_IsString(tipo) || tipo->valuestring == nullptr){
+		enviarError(cmd.fd, requestId, "", "TIPO_INVALIDO", "type", "se esperaba texto");
+		cJSON_Delete(raiz);
+		return;
+	}
+	const char* comando = tipo->valuestring;
+	if(strcmp(comando, "ESTOP") == 0){
+		if(me != nullptr){
+			me->setEstop(true);
+		}
+		vTaskDelay(pdMS_TO_TICKS(15));
+		int16_t pwm[2] = {0, 0};
+		if(me != nullptr){
+			pwm[0] = me->getPwmObjetivo(0);
+			pwm[1] = me->getPwmObjetivo(1);
+		}
+		enviarAck(cmd.fd, requestId, comando, "ESTOP_ACTIVO", false, pwm);
+	}else if(strcmp(comando, "RESUME") == 0){
+		if(me != nullptr){
+			me->setEstop(false);
+		}
+		enviarAck(cmd.fd, requestId, comando, "RESUME_APLICADO", false);
+	}else if(strcmp(comando, "GET_CONFIG") == 0){
+		enviarConfig(cmd.fd, requestId);
+	}else if(strcmp(comando, "SET_CONFIG") == 0){
+		if(me != nullptr && !me->getEstop()){
+			enviarError(cmd.fd, requestId, comando, "ROBOT_ACTIVO", "", "activa STOP antes de guardar");
+			cJSON_Delete(raiz);
+			return;
+		}
+		cJSON* payload = cJSON_GetObjectItemCaseSensitive(raiz, "payload");
+		ConfiguracionSolicitud solicitud;
+		solicitud.fd = cmd.fd;
+		snprintf(solicitud.requestId, sizeof(solicitud.requestId), "%s", requestId);
+		ConfiguracionResultado resultado = configuracionValidar(payload, &solicitud);
+		if(!resultado.ok){
+			enviarError(cmd.fd, requestId, comando, resultado.codigo, resultado.campo, resultado.mensaje);
+		}else if(colaConfig == nullptr || xQueueSend(colaConfig, &solicitud, 0) != pdTRUE){
+			enviarError(cmd.fd, requestId, comando, "OCUPADO", "", "ya hay una configuracion pendiente");
+		}
+	}else if(strcmp(comando, "LIST_PROFILES") == 0){
+		SolicitudPerfil solicitud;
+		solicitud.fd = cmd.fd;
+		snprintf(solicitud.requestId, sizeof(solicitud.requestId), "%s", requestId);
+		solicitud.tipo = PERFIL_LISTAR;
+		if(!encolarPerfil(solicitud)){
+			enviarError(cmd.fd, requestId, comando, "OCUPADO", "", "cola de perfiles llena");
+		}
+	}else if(strcmp(comando, "SAVE_PROFILE") == 0){
+		if(me == nullptr || !me->getEstop()){
+			enviarError(cmd.fd, requestId, comando, "ROBOT_ACTIVO", "", "activa STOP antes de guardar");
+			cJSON_Delete(raiz);
+			return;
+		}
+		char nombre[GestorPerfiles::NOMBRE_MAX + 1];
+		if(!leerNombre(raiz, nombre, sizeof(nombre))){
+			enviarError(cmd.fd, requestId, comando, "NOMBRE_INVALIDO", "name", "nombre vacio");
+		}else{
+			cJSON* payload = cJSON_GetObjectItemCaseSensitive(raiz, "payload");
+			ConfiguracionSolicitud configuracion;
+			ConfiguracionResultado resultado = configuracionValidar(payload, &configuracion);
+			if(!resultado.ok){
+				enviarError(cmd.fd, requestId, comando, resultado.codigo, resultado.campo, resultado.mensaje);
+			}else if((configuracion.mascara & CFG_MASCARA_PERFIL) != CFG_MASCARA_PERFIL){
+				enviarError(cmd.fd, requestId, comando, "PERFIL_INCOMPLETO", "payload", "faltan campos de configuracion");
+			}else{
+				SolicitudPerfil solicitud;
+				solicitud.fd = cmd.fd;
+				snprintf(solicitud.requestId, sizeof(solicitud.requestId), "%s", requestId);
+				solicitud.tipo = PERFIL_GUARDAR;
+				memcpy(solicitud.nombre, nombre, sizeof(nombre));
+				if(!configuracionSerializarPerfil(configuracion.valores, solicitud.json, sizeof(solicitud.json))){
+					enviarError(cmd.fd, requestId, comando, "JSON_GRANDE", "", "perfil demasiado grande");
+				}else if(!encolarPerfil(solicitud)){
+					enviarError(cmd.fd, requestId, comando, "OCUPADO", "", "cola de perfiles llena");
+				}
+			}
+		}
+	}else if(strcmp(comando, "LOAD_PROFILE") == 0){
+		char nombre[GestorPerfiles::NOMBRE_MAX + 1];
+		if(!leerNombre(raiz, nombre, sizeof(nombre))){
+			enviarError(cmd.fd, requestId, comando, "NOMBRE_INVALIDO", "name", "nombre vacio");
+		}else{
+			SolicitudPerfil solicitud;
+			solicitud.fd = cmd.fd;
+			snprintf(solicitud.requestId, sizeof(solicitud.requestId), "%s", requestId);
+			solicitud.tipo = PERFIL_CARGAR;
+			memcpy(solicitud.nombre, nombre, sizeof(nombre));
+			if(!encolarPerfil(solicitud)){
+				enviarError(cmd.fd, requestId, comando, "OCUPADO", "", "cola de perfiles llena");
+			}
+		}
+	}else if(strcmp(comando, "DELETE_PROFILE") == 0){
+		if(me == nullptr || !me->getEstop()){
+			enviarError(cmd.fd, requestId, comando, "ROBOT_ACTIVO", "", "activa STOP antes de borrar");
+			cJSON_Delete(raiz);
+			return;
+		}
+		char nombre[GestorPerfiles::NOMBRE_MAX + 1];
+		if(!leerNombre(raiz, nombre, sizeof(nombre))){
+			enviarError(cmd.fd, requestId, comando, "NOMBRE_INVALIDO", "name", "nombre vacio");
+		}else{
+			SolicitudPerfil solicitud;
+			solicitud.fd = cmd.fd;
+			snprintf(solicitud.requestId, sizeof(solicitud.requestId), "%s", requestId);
+			solicitud.tipo = PERFIL_BORRAR;
+			memcpy(solicitud.nombre, nombre, sizeof(nombre));
+			if(!encolarPerfil(solicitud)){
+				enviarError(cmd.fd, requestId, comando, "OCUPADO", "", "cola de perfiles llena");
+			}
+		}
+	}else if(strcmp(comando, "LIST_MATCHES") == 0){
+		enviarMatchList(cmd.fd);
+	}else if(strcmp(comando, "SYNC_START") == 0){
+		if(me == nullptr || !me->getEstop()){
+			enviarError(cmd.fd, requestId, comando, "ROBOT_ACTIVO", "", "activa STOP antes de sincronizar");
+			cJSON_Delete(raiz);
+			return;
+		}
+		if(sync == nullptr || !sync->mqttConectado()){
+			enviarError(cmd.fd, requestId, comando, "SIN_MQTT", "", "MQTT sin conexion");
+		}else if(sync->ocupado()){
+			enviarError(cmd.fd, requestId, comando, "OCUPADO", "", "ya hay una sincronizacion en curso");
+		}else{
+			cJSON* match = cJSON_GetObjectItemCaseSensitive(raiz, "match_id");
+			if(!cJSON_IsString(match) || match->valuestring == nullptr){
+				enviarError(cmd.fd, requestId, comando, "MATCH_INVALIDO", "match_id", "se esperaba el nombre del combate");
+			}else{
+				CombateArchivo archivo;
+				if(alm == nullptr || !alm->abrirCombate(match->valuestring, &archivo)){
+					enviarError(cmd.fd, requestId, comando, "COMBATE_NO_EXISTE", "match_id", "combate no encontrado");
+				}else{
+					alm->cerrarCombate(&archivo);
+					if(!sync->solicitar(match->valuestring)){
+						enviarError(cmd.fd, requestId, comando, "OCUPADO", "", "no se pudo iniciar la sincronizacion");
+					}else{
+						enviarAck(cmd.fd, requestId, comando, "SYNC_INICIADA", false);
+					}
+				}
+			}
+		}
+	}else{
+		enviarError(cmd.fd, requestId, comando, "COMANDO_DESCONOCIDO", "type", "orden no reconocida");
+	}
+	cJSON_Delete(raiz);
+}
+
+void ServidorWeb::tareaComandosFn(void* arg){
+	ServidorWeb* self = (ServidorWeb*)arg;
+	ComandoEntrante cmd;
+	while(true){
+		if(xQueueReceive(self->colaComandos, &cmd, portMAX_DELAY) == pdTRUE){
+			self->procesarComando(cmd);
+		}
+	}
+}
+
+void ServidorWeb::tareaConfigFn(void* arg){
+	ServidorWeb* self = (ServidorWeb*)arg;
+	ConfiguracionSolicitud solicitud;
+	while(true){
+		if(xQueueReceive(self->colaConfig, &solicitud, portMAX_DELAY) != pdTRUE){
+			continue;
+		}
+		if(configuracionGuardar(solicitud)){
+			self->enviarAck(solicitud.fd, solicitud.requestId, "SET_CONFIG", "OK", true);
+			vTaskDelay(pdMS_TO_TICKS(900));
+			esp_restart();
+		}else{
+			self->enviarError(solicitud.fd, solicitud.requestId, "SET_CONFIG", "NVS_FALLO", "", "no se pudo persistir");
+		}
+	}
+}
+
+void ServidorWeb::tareaPerfilesFn(void* arg){
+	ServidorWeb* self = (ServidorWeb*)arg;
+	SolicitudPerfil solicitud;
+	while(true){
+		if(xQueueReceive(self->colaPerfiles, &solicitud, portMAX_DELAY) != pdTRUE){
+			continue;
+		}
+		if(solicitud.tipo == PERFIL_LISTAR){
+			self->enviarListaPerfiles(solicitud.fd, solicitud.requestId);
+		}else if(solicitud.tipo == PERFIL_GUARDAR){
+			ResultadoPerfil resultado = self->perfiles.guardar(solicitud.nombre, solicitud.json);
+			if(resultado == ResultadoPerfil::OK){
+				self->enviarAck(solicitud.fd, solicitud.requestId, "SAVE_PROFILE", "PERFIL_GUARDADO", false);
+				self->enviarListaPerfiles(solicitud.fd, solicitud.requestId);
+			}else{
+				self->enviarError(solicitud.fd, solicitud.requestId, "SAVE_PROFILE", codigoPerfil(resultado), "", "no se pudo guardar el perfil");
+			}
+		}else if(solicitud.tipo == PERFIL_CARGAR){
+			char json[GestorPerfiles::JSON_MAX];
+			ResultadoPerfil resultado = self->perfiles.cargar(solicitud.nombre, json, sizeof(json));
+			if(resultado == ResultadoPerfil::OK){
+				self->enviarPerfil(solicitud.fd, solicitud.requestId, solicitud.nombre, json);
+			}else{
+				self->enviarError(solicitud.fd, solicitud.requestId, "LOAD_PROFILE", codigoPerfil(resultado), "", "no se pudo cargar el perfil");
+			}
+		}else if(solicitud.tipo == PERFIL_BORRAR){
+			ResultadoPerfil resultado = self->perfiles.borrar(solicitud.nombre);
+			if(resultado == ResultadoPerfil::OK){
+				self->enviarAck(solicitud.fd, solicitud.requestId, "DELETE_PROFILE", "PERFIL_ELIMINADO", false);
+				self->enviarListaPerfiles(solicitud.fd, solicitud.requestId);
+			}else{
+				self->enviarError(solicitud.fd, solicitud.requestId, "DELETE_PROFILE", codigoPerfil(resultado), "", "no se pudo borrar el perfil");
+			}
+		}
+	}
+}
+
+void ServidorWeb::enviarListaPerfiles(int fd, const char* requestId){
+	char nombres[GestorPerfiles::MAX][GestorPerfiles::NOMBRE_MAX + 1];
+	int cantidad = perfiles.listar(nombres, GestorPerfiles::MAX);
+	cJSON* raiz = cJSON_CreateObject();
+	if(raiz == nullptr){
+		return;
+	}
+	cJSON_AddStringToObject(raiz, "type", "PROFILE_LIST");
+	if(requestId != nullptr && requestId[0] != '\0'){
+		cJSON_AddStringToObject(raiz, "request_id", requestId);
+	}
+	cJSON_AddNumberToObject(raiz, "capacity", perfiles.capacidad());
+	cJSON_AddNumberToObject(raiz, "count", cantidad);
+	cJSON* lista = cJSON_AddArrayToObject(raiz, "names");
+	for(int i = 0; i < cantidad; i++){
+		cJSON_AddItemToArray(lista, cJSON_CreateString(nombres[i]));
+	}
+	enviar(raiz, fd);
+}
+
+void ServidorWeb::enviarPerfil(int fd, const char* requestId, const char* nombre, const char* json){
+	cJSON* config = cJSON_Parse(json);
+	if(config == nullptr){
+		enviarError(fd, requestId, "LOAD_PROFILE", "NVS_FALLO", "", "perfil corrupto");
+		return;
+	}
+	cJSON* raiz = cJSON_CreateObject();
+	if(raiz == nullptr){
+		cJSON_Delete(config);
+		return;
+	}
+	cJSON_AddStringToObject(raiz, "type", "PROFILE_SNAPSHOT");
+	if(requestId != nullptr && requestId[0] != '\0'){
+		cJSON_AddStringToObject(raiz, "request_id", requestId);
+	}
+	cJSON_AddStringToObject(raiz, "name", nombre);
+	cJSON_AddItemToObject(raiz, "config", config);
+	enviar(raiz, fd);
+}
+
+void ServidorWeb::enviar(cJSON* raiz, int fd){
+	if(raiz == nullptr){
+		return;
+	}
+	char* texto = cJSON_PrintUnformatted(raiz);
+	cJSON_Delete(raiz);
+	if(texto == nullptr){
+		return;
+	}
+	httpd_ws_frame_t marco = {};
+	marco.type = HTTPD_WS_TYPE_TEXT;
+	marco.payload = (uint8_t*)texto;
+	marco.len = strlen(texto);
+	if(muxEnvio != nullptr && xSemaphoreTake(muxEnvio, pdMS_TO_TICKS(1000)) == pdTRUE){
+		if(httpd_ws_send_frame_async(servidor, fd, &marco) != ESP_OK){
+			quitarCliente(fd);
+		}
+		xSemaphoreGive(muxEnvio);
+	}else{
+		quitarCliente(fd);
+	}
+	free(texto);
+}
+
+esp_err_t ServidorWeb::manejadorWs(httpd_req_t* req){
+	ServidorWeb* self = (ServidorWeb*)req->user_ctx;
+	int fd = httpd_req_to_sockfd(req);
+
+	if(req->method == HTTP_GET){
+		self->agregarCliente(fd);
+		self->enviarHello(fd);
+		self->enviarConfig(fd);
+		return ESP_OK;
+	}
+
+	httpd_ws_frame_t marco = {};
+	esp_err_t err = httpd_ws_recv_frame(req, &marco, 0);
+	if(err != ESP_OK){
+		self->quitarCliente(fd);
+		return err;
+	}
+	if(marco.type == HTTPD_WS_TYPE_CLOSE){
+		self->quitarCliente(fd);
+		return ESP_OK;
+	}
+	if(marco.len == 0){
+		return ESP_OK;
+	}
+	if(marco.len > WS_MAX){
+		self->enviarError(fd, "", "", "TRAMA_GRANDE", "", "maximo 1024 bytes");
+		self->quitarCliente(fd);
+		return ESP_FAIL;
+	}
+
+	uint8_t buffer[WS_MAX];
+	marco.payload = buffer;
+	err = httpd_ws_recv_frame(req, &marco, marco.len);
+	if(err != ESP_OK){
+		self->quitarCliente(fd);
+		return err;
+	}
+	if(marco.type != HTTPD_WS_TYPE_TEXT){
+		return ESP_OK;
+	}
+	if(!self->encolarComando(fd, buffer, marco.len)){
+		self->enviarError(fd, "", "", "COLA_LLENA", "", "demasiadas ordenes pendientes");
+	}
+	return ESP_OK;
+}
+
+void ServidorWeb::begin(){
+	httpd_config_t conf = HTTPD_DEFAULT_CONFIG();
+	conf.max_uri_handlers = 8;
+	conf.max_open_sockets = 7;
+	conf.lru_purge_enable = true;
+	conf.stack_size = 8192;
+	conf.send_wait_timeout = 2;
+
+	if(httpd_start(&servidor, &conf) != ESP_OK){
+		ESP_LOGE(TAG, "no se pudo iniciar el servidor web");
+		servidor = nullptr;
+		return;
+	}
+	muxEnvio = xSemaphoreCreateMutex();
+	if(!perfiles.begin()){
+		ESP_LOGE(TAG, "no se pudo cargar el indice de perfiles");
+	}
+
+	colaComandos = xQueueCreateStatic(WEB_COLA_COMANDOS, sizeof(ComandoEntrante), storageColaComandos, &tcbColaComandos);
+	colaConfig = xQueueCreateStatic(WEB_COLA_CONFIG, sizeof(ConfiguracionSolicitud), storageColaConfig, &tcbColaConfig);
+	colaPerfiles = xQueueCreateStatic(WEB_COLA_PERFILES, sizeof(SolicitudPerfil), storageColaPerfiles, &tcbColaPerfiles);
+	if(colaComandos == nullptr || colaConfig == nullptr || colaPerfiles == nullptr){
+		ESP_LOGE(TAG, "no se pudieron crear las colas de comandos");
+	}else{
+		tareaComandos = xTaskCreateStaticPinnedToCore(ServidorWeb::tareaComandosFn, "comandosWeb", sizeof(stackComandos), this, 3, stackComandos, &tcbTareaComandos, 0);
+		tareaConfig = xTaskCreateStaticPinnedToCore(ServidorWeb::tareaConfigFn, "configWeb", sizeof(stackConfig), this, 1, stackConfig, &tcbTareaConfig, 0);
+		tareaPerfiles = xTaskCreateStaticPinnedToCore(ServidorWeb::tareaPerfilesFn, "perfilesWeb", sizeof(stackPerfiles), this, 1, stackPerfiles, &tcbTareaPerfiles, 0);
+	}
+
+	httpd_uri_t raiz = {};
+	raiz.uri = "/";
+	raiz.method = HTTP_GET;
+	raiz.handler = ServidorWeb::manejadorHttp;
+	raiz.user_ctx = this;
+	httpd_register_uri_handler(servidor, &raiz);
+
+	httpd_uri_t indice = raiz;
+	indice.uri = "/index.html";
+	httpd_register_uri_handler(servidor, &indice);
+
+	httpd_uri_t css = raiz;
+	css.uri = "/robot.css";
+	httpd_register_uri_handler(servidor, &css);
+
+	httpd_uri_t js = raiz;
+	js.uri = "/robot.js";
+	httpd_register_uri_handler(servidor, &js);
+
+	httpd_uri_t ws = {};
+	ws.uri = "/ws";
+	ws.method = HTTP_GET;
+	ws.handler = ServidorWeb::manejadorWs;
+	ws.user_ctx = this;
+	ws.is_websocket = true;
+	httpd_register_uri_handler(servidor, &ws);
+
+	ESP_LOGI(TAG, "servidor web en http://192.168.4.1/");
+}
+
+void ServidorWeb::enviarHello(int fd){
+	cJSON* raiz = cJSON_CreateObject();
+	if(raiz == nullptr){
+		return;
+	}
+	cJSON_AddStringToObject(raiz, "type", "HELLO");
+	cJSON_AddNumberToObject(raiz, "protocol", 1);
+	cJSON_AddNumberToObject(raiz, "mode", modo);
+	cJSON_AddNumberToObject(raiz, "fsm_state", me ? me->getEstado() : 0);
+	cJSON_AddBoolToObject(raiz, "estop", me ? me->getEstop() : false);
+
+	cJSON* grab = cJSON_AddObjectToObject(raiz, "recording");
+	cJSON_AddBoolToObject(grab, "active", reg ? reg->getActivo() : false);
+	cJSON_AddNumberToObject(grab, "samples", reg ? reg->getEscritos() : 0);
+	cJSON_AddBoolToObject(grab, "overflow", reg ? reg->getOverflow() : false);
+
+	uint32_t total = alm ? alm->espacioTotal() : 0;
+	uint32_t libre = alm ? alm->espacioLibre() : 0;
+	cJSON* storage = cJSON_AddObjectToObject(raiz, "storage");
+	cJSON_AddNumberToObject(storage, "used_bytes", total > libre ? total - libre : 0);
+	cJSON_AddNumberToObject(storage, "total_bytes", total);
+	cJSON_AddNumberToObject(storage, "matches", alm ? alm->listarCombates() : 0);
+
+	cJSON* mqtt = cJSON_AddObjectToObject(raiz, "mqtt");
+	bool sta = wi ? wi->getStaConectado() : false;
+	bool mqttConectado = sync ? sync->mqttConectado() : false;
+	int estadoSync = sync ? sync->getProgreso().estado : (int)EstadoSync::IDLE;
+	cJSON_AddBoolToObject(mqtt, "sta_connected", sta);
+	cJSON_AddBoolToObject(mqtt, "connected", mqttConectado);
+	cJSON_AddStringToObject(mqtt, "sync_state", estadoSyncTexto((uint8_t)estadoSync));
+
+	enviar(raiz, fd);
+}
+
+void ServidorWeb::enviarConfig(int fd, const char* requestId){
+	cJSON* raiz = cJSON_CreateObject();
+	if(raiz == nullptr){
+		return;
+	}
+	cJSON_AddStringToObject(raiz, "type", "CONFIG_SNAPSHOT");
+	if(requestId != nullptr && requestId[0] != '\0'){
+		cJSON_AddStringToObject(raiz, "request_id", requestId);
+	}
+	configuracionPublicarSnapshot(raiz);
+
+	enviar(raiz, fd);
+}
+
+void ServidorWeb::enviarMatchList(int fd){
+	if(alm == nullptr){
+		return;
+	}
+	CombateInfo info[8];
+	int total = alm->listar(info, 8);
+	cJSON* raiz = cJSON_CreateObject();
+	if(raiz == nullptr){
+		return;
+	}
+	cJSON_AddStringToObject(raiz, "type", "MATCH_LIST");
+	cJSON_AddNumberToObject(raiz, "count", total);
+	cJSON* lista = cJSON_AddArrayToObject(raiz, "matches");
+	int guardados = total < 8 ? total : 8;
+	for(int i = 0; i < guardados; i++){
+		cJSON* combate = cJSON_CreateObject();
+		cJSON_AddStringToObject(combate, "name", info[i].nombre);
+		cJSON_AddNumberToObject(combate, "bytes", info[i].bytes);
+		cJSON_AddNumberToObject(combate, "samples", info[i].muestras);
+		cJSON_AddNumberToObject(combate, "uptime0_ms", info[i].uptime0_ms);
+		cJSON_AddNumberToObject(combate, "result", info[i].resultado);
+		cJSON_AddItemToArray(lista, combate);
+	}
+	enviar(raiz, fd);
+}
+
+void ServidorWeb::enviarSyncProgress(int fd){
+	if(sync == nullptr){
+		return;
+	}
+	ProgresoSync progreso = sync->getProgreso();
+	cJSON* raiz = cJSON_CreateObject();
+	if(raiz == nullptr){
+		return;
+	}
+	cJSON_AddStringToObject(raiz, "type", "SYNC_PROGRESS");
+	cJSON_AddStringToObject(raiz, "match_id", progreso.matchId);
+	cJSON_AddStringToObject(raiz, "state", estadoSyncTexto(progreso.estado));
+	cJSON_AddNumberToObject(raiz, "chunks_sent", progreso.chunksEnviados);
+	cJSON_AddNumberToObject(raiz, "chunks_total", progreso.chunksTotal);
+	cJSON_AddNumberToObject(raiz, "bytes_sent", progreso.bytesEnviados);
+	cJSON_AddNumberToObject(raiz, "bytes_total", progreso.bytesTotal);
+	cJSON_AddStringToObject(raiz, "message", progreso.mensaje);
+	enviar(raiz, fd);
+}
+
+void ServidorWeb::enviarMqttStatus(int fd){
+	cJSON* raiz = cJSON_CreateObject();
+	if(raiz == nullptr){
+		return;
+	}
+	cJSON_AddStringToObject(raiz, "type", "MQTT_STATUS");
+	cJSON_AddBoolToObject(raiz, "connected", sync ? sync->mqttConectado() : false);
+	cJSON_AddBoolToObject(raiz, "sta_connected", wi ? wi->getStaConectado() : false);
+	cJSON_AddStringToObject(raiz, "sync_state", estadoSyncTexto(sync ? sync->getProgreso().estado : (uint8_t)EstadoSync::IDLE));
+	enviar(raiz, fd);
+}
+
+void ServidorWeb::enviarTelemetria(int fd){
+	if(tm == nullptr){
+		return;
+	}
+	Datos d = tm->getDatos();
+
+	cJSON* raiz = cJSON_CreateObject();
+	if(raiz == nullptr){
+		return;
+	}
+	cJSON_AddStringToObject(raiz, "type", "TELEMETRY");
+	cJSON_AddNumberToObject(raiz, "seq", d.seq);
+	cJSON_AddNumberToObject(raiz, "timestamp_ms", d.tiempo);
+
+	cJSON* fsm = cJSON_AddObjectToObject(raiz, "fsm");
+	cJSON_AddNumberToObject(fsm, "state", d.estado);
+	cJSON_AddNumberToObject(fsm, "strategy", d.estrategia);
+	cJSON_AddNumberToObject(fsm, "cycle_us", d.ciclo);
+	cJSON_AddBoolToObject(fsm, "started", (d.banderas & BANDERA_INICIO) != 0);
+	cJSON_AddBoolToObject(fsm, "estop", (d.banderas & BANDERA_STOP) != 0);
+	cJSON_AddBoolToObject(fsm, "evasion", (d.banderas & BANDERA_EVASION) != 0);
+
+	cJSON* motores = cJSON_AddObjectToObject(raiz, "motors");
+	cJSON_AddNumberToObject(motores, "target_left", d.pwm[0]);
+	cJSON_AddNumberToObject(motores, "target_right", d.pwm[1]);
+	cJSON_AddNullToObject(motores, "stall_left");
+	cJSON_AddNullToObject(motores, "stall_right");
+
+	cJSON* tof = cJSON_AddObjectToObject(raiz, "tof");
+	cJSON* dist = cJSON_AddArrayToObject(tof, "distance_mm");
+	cJSON* est = cJSON_AddArrayToObject(tof, "status");
+	cJSON* senal = cJSON_AddArrayToObject(tof, "signal_raw");
+	cJSON* amb = cJSON_AddArrayToObject(tof, "ambient_raw");
+	for(int i = 0; i < 6; i++){
+		cJSON_AddItemToArray(dist, cJSON_CreateNumber(d.ToF[i]));
+		cJSON_AddItemToArray(est, cJSON_CreateNumber(d.estadoToF[i]));
+		cJSON_AddItemToArray(senal, cJSON_CreateNumber(d.señalToF[i]));
+		cJSON_AddItemToArray(amb, cJSON_CreateNumber(d.ambienteToF[i]));
+	}
+
+	cJSON* tcrt = cJSON_AddObjectToObject(raiz, "tcrt");
+	cJSON* raw = cJSON_AddArrayToObject(tcrt, "raw");
+	cJSON* blanco = cJSON_AddArrayToObject(tcrt, "line_white");
+	for(int i = 0; i < 4; i++){
+		cJSON_AddItemToArray(raw, cJSON_CreateNumber(d.Tcrt[i]));
+		cJSON_AddItemToArray(blanco, cJSON_CreateBool(d.Tcrt[i] != 0));
+	}
+
+	cJSON* drv = cJSON_AddArrayToObject(raiz, "drv_raw");
+	for(int i = 0; i < 4; i++){
+		cJSON_AddItemToArray(drv, cJSON_CreateNumber(d.drv[i]));
+	}
+
+	cJSON* bateria = cJSON_AddObjectToObject(raiz, "battery");
+	cJSON_AddNumberToObject(bateria, "raw", d.bateria);
+	cJSON_AddNumberToObject(bateria, "mv", d.bateria_mv);
+
+	cJSON* sistema = cJSON_AddObjectToObject(raiz, "system");
+	cJSON_AddNumberToObject(sistema, "rssi_dbm", d.wifi);
+	cJSON_AddNumberToObject(sistema, "heap_bytes", d.heap);
+	cJSON_AddNumberToObject(sistema, "uptime_ms", d.tiempo);
+
+	cJSON* grab = cJSON_AddObjectToObject(raiz, "recording");
+	cJSON_AddBoolToObject(grab, "active", reg ? reg->getActivo() : false);
+	cJSON_AddNumberToObject(grab, "samples", reg ? reg->getEscritos() : 0);
+	cJSON_AddNumberToObject(grab, "dropped", 0);
+	cJSON_AddBoolToObject(grab, "overflow", reg ? reg->getOverflow() : false);
+
+	enviar(raiz, fd);
+}
+
+void ServidorWeb::difundir(){
+	if(servidor == nullptr){
+		return;
+	}
+	static TickType_t ultimoEstado = 0;
+	TickType_t ahora = xTaskGetTickCount();
+	bool enviarEstado = (ahora - ultimoEstado) >= pdMS_TO_TICKS(500);
+	if(enviarEstado){
+		ultimoEstado = ahora;
+	}
+
+	size_t cantidad = MAX_CLIENTES + 5;
+	int fds[MAX_CLIENTES + 5];
+	if(httpd_get_client_list(servidor, &cantidad, fds) != ESP_OK){
+		return;
+	}
+	for(size_t i = 0; i < cantidad; i++){
+		int fd = fds[i];
+		if(httpd_ws_get_fd_info(servidor, fd) != HTTPD_WS_CLIENT_WEBSOCKET){
+			continue;
+		}
+		if(agregarCliente(fd)){
+			enviarHello(fd);
+			enviarConfig(fd);
+			enviarMatchList(fd);
+			enviarMqttStatus(fd);
+			enviarSyncProgress(fd);
+		}
+		enviarTelemetria(fd);
+		if(enviarEstado){
+			enviarMqttStatus(fd);
+			enviarSyncProgress(fd);
+		}
+	}
+}
+
+
+==========================================
+FILE PATH: ./esp32-s3/components/comunicaciones/ServidorWeb.h
+==========================================
+
+#ifndef SERVIDORWEB_H
+#define SERVIDORWEB_H
+
+#include "esp_http_server.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
+#include "freertos/queue.h"
+#include "freertos/task.h"
+#include "cJSON.h"
+#include "Telemetria.h"
+#include "RegistroCombate.h"
+#include "Almacenamiento.h"
+#include "MaquinaEstados.h"
+#include "Wifi.h"
+#include "ConfiguracionRobot.h"
+#include "GestorPerfiles.h"
+#include "Sincronizacion.h"
+
+constexpr int WEB_COLA_COMANDOS = 4;
+constexpr int WEB_COLA_CONFIG = 1;
+constexpr int WEB_COLA_PERFILES = 2;
+constexpr int WEB_COMANDO_MAX = 1024;
+
+struct ComandoEntrante {
+	int fd = -1;
+	uint16_t largo = 0;
+	char texto[WEB_COMANDO_MAX + 1] = {0};
+};
+
+enum : uint8_t {
+	PERFIL_LISTAR = 1,
+	PERFIL_GUARDAR = 2,
+	PERFIL_CARGAR = 3,
+	PERFIL_BORRAR = 4,
+};
+
+struct SolicitudPerfil {
+	int fd = -1;
+	char requestId[32] = {0};
+	uint8_t tipo = 0;
+	char nombre[GestorPerfiles::NOMBRE_MAX + 1] = {0};
+	char json[GestorPerfiles::JSON_MAX] = {0};
+};
+
+class ServidorWeb{
+	private:
+		httpd_handle_t servidor;
+		SemaphoreHandle_t muxEnvio;
+		portMUX_TYPE muxClientes = portMUX_INITIALIZER_UNLOCKED;
+		int clientes[2];
+		Telemetria* tm;
+		RegistroCombate* reg;
+		Almacenamiento* alm;
+		MaquinaEstados* me;
+		Wifi* wi;
+		Sincronizacion* sync;
+		int modo;
+
+		QueueHandle_t colaComandos = nullptr;
+		QueueHandle_t colaConfig = nullptr;
+		StaticQueue_t tcbColaComandos;
+		StaticQueue_t tcbColaConfig;
+		uint8_t storageColaComandos[WEB_COLA_COMANDOS * sizeof(ComandoEntrante)];
+		uint8_t storageColaConfig[WEB_COLA_CONFIG * sizeof(ConfiguracionSolicitud)];
+
+		TaskHandle_t tareaComandos = nullptr;
+		TaskHandle_t tareaConfig = nullptr;
+		StaticTask_t tcbTareaComandos;
+		StaticTask_t tcbTareaConfig;
+		StackType_t stackComandos[8192];
+		StackType_t stackConfig[4096];
+
+		GestorPerfiles perfiles;
+		QueueHandle_t colaPerfiles = nullptr;
+		StaticQueue_t tcbColaPerfiles;
+		uint8_t storageColaPerfiles[WEB_COLA_PERFILES * sizeof(SolicitudPerfil)];
+		TaskHandle_t tareaPerfiles = nullptr;
+		StaticTask_t tcbTareaPerfiles;
+		StackType_t stackPerfiles[12288];
+
+		static esp_err_t manejadorHttp(httpd_req_t* req);
+		static esp_err_t manejadorWs(httpd_req_t* req);
+		static void tareaComandosFn(void* arg);
+		static void tareaConfigFn(void* arg);
+		static void tareaPerfilesFn(void* arg);
+		bool agregarCliente(int fd);
+		void quitarCliente(int fd);
+		bool encolarComando(int fd, const uint8_t* datos, size_t largo);
+		bool encolarPerfil(const SolicitudPerfil& solicitud);
+		void procesarComando(const ComandoEntrante& cmd);
+		void enviarListaPerfiles(int fd, const char* requestId);
+		void enviarPerfil(int fd, const char* requestId, const char* nombre, const char* json);
+		void enviar(cJSON* raiz, int fd);
+		void enviarHello(int fd);
+		void enviarConfig(int fd, const char* requestId = nullptr);
+		void enviarTelemetria(int fd);
+		void enviarMatchList(int fd);
+		void enviarSyncProgress(int fd);
+		void enviarMqttStatus(int fd);
+		void enviarAck(int fd, const char* requestId, const char* comando, const char* resultado, bool reboot, const int16_t* pwm = nullptr);
+		void enviarError(int fd, const char* requestId, const char* comando, const char* codigo, const char* campo, const char* mensaje);
+
+	public:
+		ServidorWeb(Telemetria* t, RegistroCombate* r, Almacenamiento* a, MaquinaEstados* m, Wifi* w, int _modo, Sincronizacion* _sync);
+		void begin();
+		void difundir();
+};
+
+#endif
+
+
+==========================================
+FILE PATH: ./esp32-s3/components/comunicaciones/Sincronizacion.cpp
+==========================================
+
+#include "Sincronizacion.h"
+#include "Almacenamiento.h"
+#include "Mqtt.h"
+#include "esp_log.h"
+#include "mbedtls/base64.h"
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+
+static const char* TAG = "sync";
+
+Sincronizacion::Sincronizacion(Almacenamiento* a, Mqtt* m) :
+	alm(a),
+	mq(m),
+	colaSolicitudes(nullptr),
+	colaAcks(nullptr),
+	tarea(nullptr),
+	activo(false)
+{
+	memset(&progreso, 0, sizeof(progreso));
+	progreso.estado = (uint8_t)EstadoSync::IDLE;
+}
+
+void Sincronizacion::begin(){
+	colaSolicitudes = xQueueCreateStatic(1, MATCH_MAX, storageSolicitudes, &tcbSolicitudes);
+	colaAcks = xQueueCreateStatic(COLA_ACK, sizeof(AckEntrante), storageAcks, &tcbAcks);
+	if(colaSolicitudes == nullptr || colaAcks == nullptr){
+		ESP_LOGE(TAG, "no se pudieron crear las colas de sincronizacion");
+		return;
+	}
+	tarea = xTaskCreateStaticPinnedToCore(Sincronizacion::tareaFn, "syncTIG", sizeof(stackTarea), this, 1, stackTarea, &tcbTarea, 0);
+}
+
+bool Sincronizacion::solicitar(const char* matchId){
+	if(matchId == nullptr || matchId[0] == '\0' || ocupado() || !Almacenamiento::nombreValido(matchId)){
+		return false;
+	}
+	char copia[MATCH_MAX];
+	snprintf(copia, sizeof(copia), "%s", matchId);
+	return xQueueSend(colaSolicitudes, copia, 0) == pdTRUE;
+}
+
+void Sincronizacion::encolarAck(const char* datos, size_t largo){
+	if(datos == nullptr || largo == 0 || colaAcks == nullptr){
+		return;
+	}
+	AckEntrante ack;
+	ack.largo = largo > ACK_MAX - 1 ? (uint16_t)(ACK_MAX - 1) : (uint16_t)largo;
+	memcpy(ack.texto, datos, ack.largo);
+	ack.texto[ack.largo] = '\0';
+	xQueueSend(colaAcks, &ack, 0);
+}
+
+ProgresoSync Sincronizacion::getProgreso(){
+	ProgresoSync copia;
+	portENTER_CRITICAL(&mux);
+	copia = progreso;
+	portEXIT_CRITICAL(&mux);
+	return copia;
+}
+
+bool Sincronizacion::mqttConectado() const {
+	return mq != nullptr && mq->getConectado();
+}
+
+void Sincronizacion::fijarProgreso(EstadoSync estado, const char* mensaje){
+	portENTER_CRITICAL(&mux);
+	progreso.estado = (uint8_t)estado;
+	snprintf(progreso.mensaje, sizeof(progreso.mensaje), "%s", mensaje != nullptr ? mensaje : "");
+	portEXIT_CRITICAL(&mux);
+}
+
+void Sincronizacion::actualizarProgreso(uint32_t bytes, uint32_t chunks){
+	portENTER_CRITICAL(&mux);
+	progreso.bytesEnviados = bytes;
+	progreso.chunksEnviados = chunks;
+	portEXIT_CRITICAL(&mux);
+}
+
+uint32_t Sincronizacion::crc32Update(uint32_t crc, const uint8_t* datos, size_t largo){
+	crc = ~crc;
+	for(size_t i = 0; i < largo; i++){
+		crc ^= datos[i];
+		for(int bit = 0; bit < 8; bit++){
+			crc = (crc >> 1) ^ (0xEDB88320u & (uint32_t)(-(int32_t)(crc & 1u)));
+		}
+	}
+	return ~crc;
+}
+
+bool Sincronizacion::publicarJson(cJSON* raiz, const char* topico){
+	if(raiz == nullptr || mq == nullptr){
+		return false;
+	}
+	char* texto = cJSON_PrintUnformatted(raiz);
+	cJSON_Delete(raiz);
+	if(texto == nullptr){
+		return false;
+	}
+	bool ok = mq->pubBin(texto, strlen(texto), topico, 1, 0);
+	free(texto);
+	return ok;
+}
+
+void Sincronizacion::ejecutar(const char* matchId){
+	if(alm == nullptr || mq == nullptr){
+		fijarProgreso(EstadoSync::ERROR, "sin almacenamiento o mqtt");
+		return;
+	}
+	if(!mq->getConectado()){
+		fijarProgreso(EstadoSync::ERROR, "MQTT sin conexion");
+		return;
+	}
+
+	CombateArchivo archivo;
+	if(!alm->abrirCombate(matchId, &archivo)){
+		fijarProgreso(EstadoSync::ERROR, "combate no existe");
+		return;
+	}
+
+	uint32_t totalBytes = archivo.bytes;
+	uint32_t totalChunks = (totalBytes + CHUNK_SIZE - 1) / CHUNK_SIZE;
+	portENTER_CRITICAL(&mux);
+	snprintf(progreso.matchId, sizeof(progreso.matchId), "%s", matchId);
+	progreso.bytesTotal = totalBytes;
+	progreso.chunksTotal = totalChunks;
+	progreso.bytesEnviados = 0;
+	progreso.chunksEnviados = 0;
+	progreso.estado = (uint8_t)EstadoSync::PUBLICANDO;
+	progreso.mensaje[0] = '\0';
+	portEXIT_CRITICAL(&mux);
+
+	cJSON* inicio = cJSON_CreateObject();
+	if(inicio == nullptr){
+		alm->cerrarCombate(&archivo);
+		fijarProgreso(EstadoSync::ERROR, "sin memoria");
+		return;
+	}
+	cJSON_AddStringToObject(inicio, "match_id", matchId);
+	cJSON_AddNumberToObject(inicio, "bytes", (double)totalBytes);
+	cJSON_AddNumberToObject(inicio, "samples", (double)archivo.cabecera.num_muestras);
+	cJSON_AddNumberToObject(inicio, "freq", (double)archivo.cabecera.freq_hz);
+	cJSON_AddNumberToObject(inicio, "sample_size", (double)archivo.cabecera.tam_muestra);
+	cJSON_AddNumberToObject(inicio, "uptime0_ms", (double)archivo.cabecera.uptime0_ms);
+	cJSON_AddNumberToObject(inicio, "result", (double)archivo.cabecera.resultado);
+	cJSON_AddNumberToObject(inicio, "chunks", (double)totalChunks);
+	cJSON_AddNumberToObject(inicio, "chunk_size", CHUNK_SIZE);
+	if(!publicarJson(inicio, "robot/sync/start")){
+		alm->cerrarCombate(&archivo);
+		fijarProgreso(EstadoSync::ERROR, "no se pudo publicar start");
+		return;
+	}
+
+	uint8_t chunk[CHUNK_SIZE];
+	char b64[2800];
+	uint32_t crc = 0;
+	uint32_t enviados = 0;
+	uint32_t index = 0;
+	while(true){
+		size_t leido = alm->leerCombate(&archivo, chunk, sizeof(chunk));
+		if(leido == 0){
+			break;
+		}
+		crc = crc32Update(crc, chunk, leido);
+		uint32_t crcChunk = crc32Update(0, chunk, leido);
+		size_t b64Len = 0;
+		if(mbedtls_base64_encode((unsigned char*)b64, sizeof(b64), &b64Len, chunk, leido) != 0 || b64Len >= sizeof(b64)){
+			alm->cerrarCombate(&archivo);
+			fijarProgreso(EstadoSync::ERROR, "fallo base64");
+			return;
+		}
+		b64[b64Len] = '\0';
+
+		cJSON* trozo = cJSON_CreateObject();
+		if(trozo == nullptr){
+			alm->cerrarCombate(&archivo);
+			fijarProgreso(EstadoSync::ERROR, "sin memoria");
+			return;
+		}
+		cJSON_AddStringToObject(trozo, "match_id", matchId);
+		cJSON_AddNumberToObject(trozo, "index", (double)index);
+		cJSON_AddNumberToObject(trozo, "total", (double)totalChunks);
+		cJSON_AddNumberToObject(trozo, "bytes", (double)leido);
+		cJSON_AddNumberToObject(trozo, "crc32", (double)crcChunk);
+		cJSON_AddStringToObject(trozo, "data", b64);
+		char* texto = cJSON_PrintUnformatted(trozo);
+		cJSON_Delete(trozo);
+		if(texto == nullptr){
+			alm->cerrarCombate(&archivo);
+			fijarProgreso(EstadoSync::ERROR, "fallo json");
+			return;
+		}
+
+		bool ok = false;
+		for(int intento = 0; intento < 5 && !ok; intento++){
+			ok = mq->pubBin(texto, strlen(texto), "robot/sync/chunk", 1, 0);
+			if(!ok){
+				vTaskDelay(pdMS_TO_TICKS(50));
+			}
+		}
+		free(texto);
+		if(!ok){
+			alm->cerrarCombate(&archivo);
+			fijarProgreso(EstadoSync::ERROR, "no se pudo publicar chunk");
+			return;
+		}
+
+		enviados += leido;
+		index++;
+		actualizarProgreso(enviados, index);
+		vTaskDelay(pdMS_TO_TICKS(3));
+	}
+	alm->cerrarCombate(&archivo);
+
+	if(enviados != totalBytes || index != totalChunks){
+		fijarProgreso(EstadoSync::ERROR, "lectura incompleta");
+		return;
+	}
+
+	cJSON* fin = cJSON_CreateObject();
+	if(fin == nullptr){
+		fijarProgreso(EstadoSync::ERROR, "sin memoria");
+		return;
+	}
+	cJSON_AddStringToObject(fin, "match_id", matchId);
+	cJSON_AddNumberToObject(fin, "bytes", (double)totalBytes);
+	cJSON_AddNumberToObject(fin, "chunks", (double)totalChunks);
+	cJSON_AddNumberToObject(fin, "crc32", (double)crc);
+	if(!publicarJson(fin, "robot/sync/end")){
+		fijarProgreso(EstadoSync::ERROR, "no se pudo publicar end");
+		return;
+	}
+	fijarProgreso(EstadoSync::ESPERANDO_ACK, "esperando ACK");
+
+	TickType_t inicioEspera = xTaskGetTickCount();
+	const TickType_t limite = pdMS_TO_TICKS(TIMEOUT_ACK_MS);
+	while(true){
+		TickType_t transcurrido = xTaskGetTickCount() - inicioEspera;
+		if(transcurrido >= limite){
+			fijarProgreso(EstadoSync::ERROR, "sin ACK");
+			return;
+		}
+		TickType_t restante = limite - transcurrido;
+		AckEntrante ack;
+		if(xQueueReceive(colaAcks, &ack, restante) != pdTRUE){
+			fijarProgreso(EstadoSync::ERROR, "sin ACK");
+			return;
+		}
+		cJSON* respuesta = cJSON_Parse(ack.texto);
+		if(respuesta == nullptr){
+			continue;
+		}
+		cJSON* id = cJSON_GetObjectItemCaseSensitive(respuesta, "match_id");
+		if(!cJSON_IsString(id) || strcmp(id->valuestring, matchId) != 0){
+			cJSON_Delete(respuesta);
+			continue;
+		}
+		cJSON* estado = cJSON_GetObjectItemCaseSensitive(respuesta, "status");
+		if(!cJSON_IsString(estado)){
+			cJSON_Delete(respuesta);
+			continue;
+		}
+		if(strcmp(estado->valuestring, "OK") == 0){
+			cJSON* bytesAck = cJSON_GetObjectItemCaseSensitive(respuesta, "bytes");
+			cJSON* crcAck = cJSON_GetObjectItemCaseSensitive(respuesta, "crc32");
+			if(!cJSON_IsNumber(bytesAck) || !cJSON_IsNumber(crcAck) ||
+			   (uint32_t)bytesAck->valuedouble != totalBytes || (uint32_t)crcAck->valuedouble != crc){
+				cJSON_Delete(respuesta);
+				fijarProgreso(EstadoSync::ERROR, "ACK no coincide");
+				return;
+			}
+			cJSON_Delete(respuesta);
+			fijarProgreso(EstadoSync::BORRANDO, "borrando");
+			if(alm->borrarCombate(matchId)){
+				fijarProgreso(EstadoSync::COMPLETO, "sincronizado y borrado");
+			}else{
+				fijarProgreso(EstadoSync::ERROR, "no se pudo borrar");
+			}
+			return;
+		}
+		cJSON* mensaje = cJSON_GetObjectItemCaseSensitive(respuesta, "message");
+		fijarProgreso(EstadoSync::ERROR, cJSON_IsString(mensaje) ? mensaje->valuestring : "ACK con error");
+		cJSON_Delete(respuesta);
+		return;
+	}
+}
+
+void Sincronizacion::tareaFn(void* arg){
+	Sincronizacion* self = (Sincronizacion*)arg;
+	char matchId[MATCH_MAX];
+	while(true){
+		if(xQueueReceive(self->colaSolicitudes, matchId, portMAX_DELAY) == pdTRUE){
+			self->activo = true;
+			self->ejecutar(matchId);
+			self->activo = false;
+		}
+	}
+}
+
+
+==========================================
+FILE PATH: ./esp32-s3/components/comunicaciones/Sincronizacion.h
+==========================================
+
+#ifndef SINCRONIZACION_H
+#define SINCRONIZACION_H
+
+#include "freertos/FreeRTOS.h"
+#include "freertos/queue.h"
+#include "freertos/task.h"
+#include "cJSON.h"
+#include <cstddef>
+#include <cstdint>
+
+class Almacenamiento;
+class Mqtt;
+
+enum class EstadoSync : uint8_t {
+	IDLE = 0,
+	PUBLICANDO,
+	ESPERANDO_ACK,
+	BORRANDO,
+	COMPLETO,
+	ERROR,
+};
+
+struct ProgresoSync {
+	char matchId[32];
+	uint8_t estado;
+	uint32_t bytesEnviados;
+	uint32_t bytesTotal;
+	uint32_t chunksEnviados;
+	uint32_t chunksTotal;
+	char mensaje[64];
+};
+
+class Sincronizacion{
+	public:
+		static constexpr int MATCH_MAX = 32;
+
+		Sincronizacion(Almacenamiento* a, Mqtt* m);
+		void begin();
+		bool solicitar(const char* matchId);
+		void encolarAck(const char* datos, size_t largo);
+		ProgresoSync getProgreso();
+		bool ocupado() const { return activo; }
+		bool mqttConectado() const;
+
+	private:
+		static constexpr int COLA_ACK = 4;
+		static constexpr int ACK_MAX = 512;
+		static constexpr int CHUNK_SIZE = 2048;
+		static constexpr uint32_t TIMEOUT_ACK_MS = 30000;
+
+		struct AckEntrante {
+			uint16_t largo;
+			char texto[ACK_MAX];
+		};
+
+		Almacenamiento* alm;
+		Mqtt* mq;
+		QueueHandle_t colaSolicitudes;
+		QueueHandle_t colaAcks;
+		StaticQueue_t tcbSolicitudes;
+		StaticQueue_t tcbAcks;
+		uint8_t storageSolicitudes[MATCH_MAX];
+		uint8_t storageAcks[COLA_ACK * sizeof(AckEntrante)];
+		TaskHandle_t tarea;
+		StaticTask_t tcbTarea;
+		StackType_t stackTarea[16384];
+		ProgresoSync progreso;
+		portMUX_TYPE mux = portMUX_INITIALIZER_UNLOCKED;
+		volatile bool activo;
+
+		static void tareaFn(void* arg);
+		void ejecutar(const char* matchId);
+		void fijarProgreso(EstadoSync estado, const char* mensaje);
+		void actualizarProgreso(uint32_t bytes, uint32_t chunks);
+		bool publicarJson(cJSON* raiz, const char* topico);
+		static uint32_t crc32Update(uint32_t crc, const uint8_t* datos, size_t largo);
+};
+
+#endif
+
+
+==========================================
 FILE PATH: ./esp32-s3/components/comunicaciones/Spi.cpp
 ==========================================
 
@@ -399,10 +3117,12 @@ FILE PATH: ./esp32-s3/components/comunicaciones/Spi.cpp
 #include "protocolo/Crc8Table.h"
 
 #define TAG "spi"
+#define TRET_MAX 1500
+#define TRET_MIN 100
 
 Spi::Spi():
 	telemetria{},
-	orden{},
+	objetivos{},
 	ok{},
 	conf{},
 	stm32_handle(nullptr),
@@ -457,6 +3177,8 @@ void Spi::armarOrden(int16_t obj_1, int16_t obj_2){
 	orden->banderas = 0;//quizas se elminara si se encuentra inutil
 	orden->cont = cont;
 	orden->final = crc8((uint8_t*)orden, sizeof(Esp_t) - 1);
+	objetivos[0] = obj_1;
+	objetivos[1] = obj_2;
 	enviarRecibir((uint8_t*)orden, rx, sizeof(Esp_t));
 	cont++;
 }
@@ -484,9 +3206,26 @@ void Spi::enviarConfiguracion(){
 	conf->inicio[1] = HEADER_2;
 	conf->inicio[2] = HEADER_3;
 	conf->id = ID_CONF;
-	conf->u_limite = sensores.leer("umbral_color", 1000);//valor por defecto a definir en el futuro
+	int32_t umbral = sensores.leer("umbral_color", 1000);
+	if(umbral < 0){
+		umbral = 0;
+	}else if(umbral > 4095){
+		umbral = 4095;
+	}
+	conf->u_limite = (uint16_t)umbral;
 	conf->t_ret = tiempos.leer("retroceso", 1000);//valor por defecto a definir en el futuro
+
+	//validacion de cotas
+	if (conf->t_ret < TRET_MIN) {
+		//cota inferior
+		conf->t_ret = TRET_MIN;
+
+	}else if (conf->t_ret > TRET_MAX) {
+		//cota superior
+		conf->t_ret = TRET_MAX;
+	}
 	conf->final = crc8((uint8_t*)conf, sizeof(Conf_t) - 1);
+	ESP_LOGI(TAG, "conf enviada: umbral=%u retroceso=%u", conf->u_limite, conf->t_ret);
 	enviarRecibir((uint8_t*)conf, rx, sizeof(Conf_t));
 }
 
@@ -544,6 +3283,18 @@ Stm_t Spi::getTelemetria() const{
 	return telemetria;
 }
 
+int16_t Spi::getObj_1() const{
+	return objetivos[0];
+}
+
+int16_t Spi::getObj_2() const{
+	return objetivos[1];
+}
+
+uint8_t Spi::getFallos() const{
+	return fallos;
+}
+
 
 ==========================================
 FILE PATH: ./esp32-s3/components/comunicaciones/Spi.h
@@ -563,7 +3314,7 @@ class Spi {
 		uint8_t* tx;
 		uint8_t* rx;
 		Stm_t telemetria;
-		Esp_t orden;
+		int16_t objetivos[2];
 		Ok_t ok;
 		Conf_t conf;
 
@@ -582,6 +3333,9 @@ class Spi {
 		void procesarRespuesta();
 		void recolectar();
 		Stm_t getTelemetria() const;
+		int16_t getObj_1() const;
+		int16_t getObj_2() const;
+		uint8_t getFallos() const;
 };
 
 #endif // SPI_H
@@ -592,58 +3346,93 @@ FILE PATH: ./esp32-s3/components/comunicaciones/Telemetria.cpp
 ==========================================
 
 #include "Telemetria.h"
-#include "DatosT.h"
-#include "Mqtt.h"
-#include "MaquinaEstados.h"
-#include "Wifi.h"
 #include "esp_system.h"
-#include "freertos/FreeRTOS.h"
-#include "freertos/task.h"
-#include <cstdio>
-#include <inttypes.h>
+#include <cstdint>
 
-#ifndef COMMIT
-#define COMMIT 0
-#endif
+#define BANDERA_INICIO (1u << 0)
+#define BANDERA_EVASION (1u << 1)
+#define BANDERA_STOP (1u << 2)
 
-// Constructor limpio, sin dependencias de hardware esclavo
-Telemetria::Telemetria(MaquinaEstados* e, Mqtt* q, Wifi* w):
+Telemetria::Telemetria(MaquinaEstados* e, SensorTof* s, Spi* sp, Wifi* w, bool _wifiActivo):
 	d{},
 	me(e),
-	mq(q),
-	wf(w)
+	sr(s),
+	spi(sp),
+	wf(w),
+	wifiActivo(_wifiActivo)
 {}
 
-void Telemetria::recopilar(){
-	me->datos(&d.estado, &d.estrategia, &d.ciclo, &d.inicio);
-	d.evasion = me->getEvasion() ? 1 : 0;
-
-	wf->signalW(&d.wifi);
-	d.tiempo = xTaskGetTickCount() * portTICK_PERIOD_MS;
-	d.heap = esp_get_free_heap_size();
+uint16_t Telemetria::bateriaMv(uint16_t raw){
+	return (uint16_t)(((uint32_t)raw * 3300u * 32u) / (4095u * 10u));
 }
 
-void Telemetria::enviar(){
-	recopilar();
+void Telemetria::recopilar(){
+	Datos n{};
 
-	char json[NJSON];
-
-	// JSON estricto. Cero ramas condicionales. Cero variables de prototipo o sensores inútiles.
-	int lon = snprintf(json, NJSON,
-		"{\"sistema\":{\"commit\":%d,\"tiempo\":%" PRIu32 ",\"heap\":%" PRIu32 ",\"bateria\":%u,\"wifi\":%d,\"evasion\":%d,\"ciclo\":%d},"
-		"\"estado\":{\"modo\":%d,\"estrategia\":%d,\"inicio\":%d},"
-		"\"motores\":{\"pwm_izq\":%d,\"pwm_der\":%d,\"drv1\":%u,\"drv2\":%u,\"drv3\":%u,\"drv4\":%u},"
-		"\"sensores\":{\"tof\":[%u,%u,%u,%u,%u,%u],\"f_estado\":[%u,%u,%u,%u,%u,%u]}}",
-		COMMIT, d.tiempo, d.heap, (unsigned)d.bateria, d.wifi, d.evasion, d.ciclo,
-		d.estado, d.estrategia, d.inicio,
-		d.pwm1, d.pwm2, (unsigned)d.drv1, (unsigned)d.drv2, (unsigned)d.drv3, (unsigned)d.drv4,
-		(unsigned)d.ToF1, (unsigned)d.ToF2, (unsigned)d.ToF3, (unsigned)d.ToF4, (unsigned)d.ToF5, (unsigned)d.ToF6,
-		(unsigned)d.estadoToF1, (unsigned)d.estadoToF2, (unsigned)d.estadoToF3, (unsigned)d.estadoToF4, (unsigned)d.estadoToF5, (unsigned)d.estadoToF6
-	);
-
-	if(lon > 0){
-		mq->pub(json, "robot/telemetria", 0, 0);
+	n.estado = me->getEstado();
+	n.estrategia = me->getEstrategia();
+	n.banderas = 0;
+	if(me->getInicio()){
+		n.banderas |= BANDERA_INICIO;
 	}
+	if(me->getEvasion()){
+		n.banderas |= BANDERA_EVASION;
+	}
+	if(me->getEstop()){
+		n.banderas |= BANDERA_STOP;
+	}
+	n.ciclo = me->getCicloUs();
+
+	n.pwm[0] = spi->getObj_1();
+	n.pwm[1] = spi->getObj_2();
+	n.spi_fallos = spi->getFallos();
+
+	Stm_t stm = spi->getTelemetria();
+	n.drv[0] = stm.drv_1;
+	n.drv[1] = stm.drv_2;
+	n.drv[2] = stm.drv_3;
+	n.drv[3] = stm.drv_4;
+	n.bateria = stm.bateria;
+	n.bateria_mv = bateriaMv(stm.bateria);
+	n.Tcrt[0] = stm.tcrt_1;
+	n.Tcrt[1] = stm.tcrt_2;
+	n.Tcrt[2] = stm.tcrt_3;
+	n.Tcrt[3] = stm.tcrt_4;
+
+	if(sr != nullptr){
+		SensorTof::TofData tof[NUM_TOF];
+		sr->getDatos(tof);
+		for(int i = 0; i < NUM_TOF; i++){
+			n.ToF[i] = tof[i].distancia;
+			n.estadoToF[i] = (uint8_t)tof[i].estado;
+			n.señalToF[i] = tof[i].señal;
+			n.ambienteToF[i] = tof[i].ambiente;
+		}
+	}
+
+	if(wifiActivo && wf != nullptr){
+		wf->signalW(&n.wifi);
+	}else{
+		n.wifi = 0;
+	}
+	n.tiempo = xTaskGetTickCount() * portTICK_PERIOD_MS;
+	n.heap = (uint32_t)esp_get_free_heap_size();
+	n.seq = ++seq;
+
+	portENTER_CRITICAL(&mux);
+	d = n;
+	portEXIT_CRITICAL(&mux);
+}
+
+void Telemetria::actualizar(){
+	recopilar();
+}
+
+Datos Telemetria::getDatos(){
+	portENTER_CRITICAL(&mux);
+	Datos copia = d;
+	portEXIT_CRITICAL(&mux);
+	return copia;
 }
 
 
@@ -655,23 +3444,29 @@ FILE PATH: ./esp32-s3/components/comunicaciones/Telemetria.h
 #define TELEMETRIA_H
 
 #include "DatosT.h"
-#include "Mqtt.h"
 #include "MaquinaEstados.h"
+#include "SensorTof.h"
+#include "Spi.h"
 #include "Wifi.h"
-
-#define NJSON 2048
+#include "freertos/FreeRTOS.h"
 
 class Telemetria{
 	private:
 		Datos d;
+		portMUX_TYPE mux = portMUX_INITIALIZER_UNLOCKED;
 		MaquinaEstados* me;
-		Mqtt* mq;
+		SensorTof* sr;
+		Spi* spi;
 		Wifi* wf;
-		
+		bool wifiActivo;
+		uint32_t seq = 0;
+
 		void recopilar();
 	public:
-		Telemetria(MaquinaEstados* e, Mqtt* q, Wifi* w);
-		void enviar();
+		Telemetria(MaquinaEstados* e, SensorTof* s, Spi* sp, Wifi* w, bool _wifiActivo);
+		void actualizar();
+		Datos getDatos();
+		static uint16_t bateriaMv(uint16_t raw);
 };
 
 #endif
@@ -690,152 +3485,139 @@ FILE PATH: ./esp32-s3/components/comunicaciones/Wifi.cpp
 #include "esp_netif.h"
 #include "esp_event.h"
 #include "esp_wifi_types.h"
+#include "esp_timer.h"
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include "freertos/event_groups.h"
 #include "esp_log.h"
 #include "mdns.h"
-#include "esp_smartconfig.h"
-#include "Nvs.h"
-#include "esp_system.h"
 
-const char* TAG = "wifi";
+static const char* TAG = "wifi";
 
-//constructor
 Wifi::Wifi() :
-	intentos(0)
+	e(nullptr),
+	intentos(0),
+	reintento(nullptr),
+	staConfigurado(false)
 {}
 
 void Wifi::begin(){
-	//crear un grupo de eventos
 	e = xEventGroupCreate();
 
 	esp_netif_create_default_wifi_sta();
+	esp_netif_create_default_wifi_ap();
 
 	intentos = 0;
+
+	esp_timer_create_args_t args = {};
+	args.callback = &Wifi::reintentar;
+	args.arg = this;
+	args.name = "wifi_reintento";
+	esp_timer_create(&args, &reintento);
 
 	wifi();
 }
 
 void Wifi::wifi(){
-	//reservar la memoria
 	wifi_init_config_t conf = WIFI_INIT_CONFIG_DEFAULT();
-
-	//verififcar si hay algun error
 	ESP_ERROR_CHECK(esp_wifi_init(&conf));
 
 	ESP_ERROR_CHECK(esp_event_handler_instance_register(WIFI_EVENT, ESP_EVENT_ANY_ID, &Wifi::evento, this, NULL));
 	ESP_ERROR_CHECK(esp_event_handler_instance_register(IP_EVENT, IP_EVENT_STA_GOT_IP, &Wifi::evento, this, NULL));
-	ESP_ERROR_CHECK(esp_event_handler_instance_register(SC_EVENT, ESP_EVENT_ANY_ID, &Wifi::evento, this, NULL));
 
-	//se establece en modo sta
-	esp_wifi_set_mode(WIFI_MODE_STA);
-	wifi_config_t w = {};
-    strcpy((char*)w.sta.ssid, WIFI);
-    strcpy((char*)w.sta.password, WIFI_PASS_CRED);
-    w.sta.threshold.authmode = WIFI_AUTH_WPA2_PSK;
+	staConfigurado = strlen(WIFI) > 0 && strcmp(WIFI, "myssid") != 0;
+	ESP_ERROR_CHECK(esp_wifi_set_mode(staConfigurado ? WIFI_MODE_APSTA : WIFI_MODE_AP));
 
-    ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &w));
-	esp_wifi_start();
-	//mobjeto del wifimanager
+	wifi_config_t sta = {};
+	snprintf((char*)sta.sta.ssid, sizeof(sta.sta.ssid), "%s", WIFI);
+	snprintf((char*)sta.sta.password, sizeof(sta.sta.password), "%s", WIFI_PASS_CRED);
+	sta.sta.threshold.authmode = WIFI_AUTH_WPA2_PSK;
+	if(staConfigurado){
+		ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &sta));
+	}
+
+	wifi_config_t ap = {};
+	snprintf((char*)ap.ap.ssid, sizeof(ap.ap.ssid), "%s", WIFI_AP);
+	ap.ap.ssid_len = strlen(WIFI_AP);
+	snprintf((char*)ap.ap.password, sizeof(ap.ap.password), "%s", WIFI_AP_PASS);
+	ap.ap.channel = 1;
+	ap.ap.max_connection = 2;
+	ap.ap.authmode = WIFI_AUTH_WPA2_PSK;
+	ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_AP, &ap));
+
+	ESP_ERROR_CHECK(esp_wifi_start());
 	esp_wifi_set_ps(WIFI_PS_NONE);
+
+	ESP_LOGI(TAG, "AP '%s' disponible; IP 192.168.4.1", WIFI_AP);
+	if(staConfigurado){
+		ESP_LOGI(TAG, "STA '%s' conectando en segundo plano", WIFI);
+	}else{
+		ESP_LOGI(TAG, "STA sin configurar; solo AP");
+	}
 }
 
 void Wifi::evento(void* arg, esp_event_base_t base, int32_t id, void* data){
 	Wifi* self = (Wifi*) arg;
 	if(base == WIFI_EVENT && id == WIFI_EVENT_STA_START){
-    	// INTENTAR CONECTAR Y VERIFICAR SI FALLA INMEDIATAMENTE
-    	esp_err_t err = esp_wifi_connect();
-    	if (err == ESP_ERR_WIFI_SSID) {
-        	// Si no hay SSID guardado, ir directo a SmartConfig
-        	ESP_LOGW("WIFI", "No hay credenciales guardadas. Iniciando SmartConfig...");
-        	self->smart();
-    	}
-	}else if(base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED){
-		if(self->intentos < 5){
+		if(self->staConfigurado){
 			esp_wifi_connect();
-			self->intentos++;
+		}
+	}else if(base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED){
+		self->intentos++;
+		xEventGroupClearBits(self->e, WIFI_CONNECTED);
+		if(self->reintento != nullptr){
+			esp_timer_stop(self->reintento);
+			esp_timer_start_once(self->reintento, 5000000ULL);
 		}else{
-			self->smart();
+			esp_wifi_connect();
+		}
+		if(self->intentos <= 5 || (self->intentos % 20) == 0){
+			ESP_LOGW(TAG, "STA sin conexion, reintento %d; el AP sigue activo", self->intentos);
 		}
 	}else if(base == IP_EVENT && id == IP_EVENT_STA_GOT_IP){
+		if(self->reintento != nullptr){
+			esp_timer_stop(self->reintento);
+		}
 		self->intentos = 0;
 		self->mdns();
 		xEventGroupSetBits(self->e, WIFI_CONNECTED);
-	}else if(base == SC_EVENT && id == SC_EVENT_SCAN_DONE){
-
-	}else if(base == SC_EVENT && id == SC_EVENT_FOUND_CHANNEL){
-
-	}else if(base == SC_EVENT && id == SC_EVENT_GOT_SSID_PSWD){
-		smartconfig_event_got_ssid_pswd_t* smartC = (smartconfig_event_got_ssid_pswd_t*) data;
-		wifi_config_t wi;
-		memset(&wi, 0, sizeof(wifi_config_t));
-		wi.sta.threshold.authmode = WIFI_AUTH_WPA2_PSK;
-
-		memcpy(&wi.sta.ssid, smartC->ssid, sizeof(wi.sta.ssid));
-		memcpy(&wi.sta.password, smartC->password, sizeof(wi.sta.password));
-
-		wi.sta.bssid_set = smartC->bssid_set;
-		if (wi.sta.bssid_set == true) {
-	    	memcpy(wi.sta.bssid, smartC->bssid, sizeof(wi.sta.bssid));
-		}
-
-		esp_wifi_disconnect();
-		esp_wifi_set_config(WIFI_IF_STA, &wi);
-		esp_wifi_connect();
-	}else if(base == SC_EVENT && id == SC_EVENT_SEND_ACK_DONE){
-		esp_smartconfig_stop();
-
-	}
-
-}
-
-void Wifi::espera(){
-    ESP_LOGW(TAG, "ESPERA: El programa está pausado esperando conexión WiFi...");
-	EventBits_t bits = xEventGroupWaitBits(e, WIFI_CONNECTED, pdFALSE, pdFALSE, pdMS_TO_TICKS(20000));
-	if(bits & WIFI_CONNECTED){
-    	ESP_LOGI(TAG, "ESPERA: WiFi conectado con éxito, continuando...");
-	}else{
-		ESP_LOGE(TAG, "TIMEOUT: No se pudo conectar al WiFi. Cambiando a modo combate y reiniciando...");
-        Nvs sys("sistema");
-        sys.guardar("modo", 1);
-		extern void limpiar_memoria();
-		limpiar_memoria();
-        esp_restart();
+		ESP_LOGI(TAG, "STA conectado");
 	}
 }
 
-//metodo para inicializar el mDNS
+void Wifi::reintentar(void* arg){
+	esp_wifi_connect();
+}
+
+bool Wifi::getStaConectado(){
+	if(e == nullptr){
+		return false;
+	}
+	return (xEventGroupGetBits(e) & WIFI_CONNECTED) != 0;
+}
+
+int Wifi::getClientesAp(){
+	wifi_sta_list_t lista = {};
+	if(esp_wifi_ap_get_sta_list(&lista) != ESP_OK){
+		return 0;
+	}
+	return lista.num;
+}
+
 void Wifi::mdns(){
-	if (mdns_init() == ESP_OK) {
-        mdns_hostname_set("robot-sumo");
-        ESP_LOGI("MDNS", "Servicio iniciado: robot-sumo.local");
-    } else {
-        ESP_LOGE("MDNS", "Fallo al iniciar mDNS");
-    }
-}
-
-//funcion que gestiona las contraseñas y redes para poder conectarse a multiples redes
-void Wifi::smart(){
-	//se elige el protocologo que va a usa
-	esp_smartconfig_set_type(SC_TYPE_ESPTOUCH);
-	//se establece la configuracion
-	smartconfig_start_config_t con = SMARTCONFIG_START_CONFIG_DEFAULT();
-	//inicializar smart config
-	esp_err_t sm = esp_smartconfig_start(&con);
-	if(sm == ESP_OK){
-		ESP_LOGW("smartconfig", "========================================================");
-		ESP_LOGW("smartconfig", "SMARTCONFIG ACTIVADO: El robot no tiene internet.");
-		ESP_LOGW("smartconfig", "Por favor, usa la App 'ESPTouch' en tu celular para");
-		ESP_LOGW("smartconfig", "enviar el nombre y contraseña de tu red WiFi.");
-		ESP_LOGW("smartconfig", "========================================================");
+	if(mdns_init() == ESP_OK){
+		mdns_hostname_set("robot-sumo");
+		ESP_LOGI("MDNS", "Servicio iniciado: robot-sumo.local");
+	}else{
+		ESP_LOGE("MDNS", "Fallo al iniciar mDNS");
 	}
 }
 
 void Wifi::signalW(int* _signal){
 	wifi_ap_record_t info;
 	int signal = 0;
-	if(esp_wifi_sta_get_ap_info(&info) == ESP_OK) {
+	if(esp_wifi_sta_get_ap_info(&info) == ESP_OK){
 		signal = info.rssi;
 	}
 	*_signal = signal;
@@ -853,25 +3635,29 @@ FILE PATH: ./esp32-s3/components/comunicaciones/Wifi.h
 #include "freertos/event_groups.h"
 #include "esp_event.h"
 #include "esp_bit_defs.h"
+#include "esp_timer.h"
 
 #define WIFI CONFIG_WIFI_SSID
 #define WIFI_PASS_CRED CONFIG_WIFI_PASSWORD
+#define WIFI_AP CONFIG_WIFI_AP_SSID
+#define WIFI_AP_PASS CONFIG_WIFI_AP_PASSWORD
 #define WIFI_CONNECTED BIT0
 
 class Wifi{
 	private:
 		EventGroupHandle_t e;
 		int intentos;
+		esp_timer_handle_t reintento;
+		bool staConfigurado;
 		void wifi();
 		static void evento(void* arg, esp_event_base_t base, int32_t id, void* data);
-		//metodo para el mDNS
+		static void reintentar(void* arg);
 		static void mdns();
-		//metodo para smartconfig
-		void smart();
 	public:
 		Wifi();
 		void begin();
-		void espera();
+		bool getStaConectado();
+		int getClientesAp();
 		void signalW(int* _signal);
 };
 #endif
@@ -891,8 +3677,7 @@ int tiempo4 = 2000; // tiempo que avanza en linea recta para buscar al oponente
 int tiempo5 = 500; // tiempo en el que gira para buscar al oponente
 
 // variables que definen limites
-int maxd = 400;    // limite de los sensores (mm)
-int limCol = 200; // tolerancia del sensor de color e infrarrojo
+int maxd = 2000;   // limite de los sensores (mm)
 uint8_t dir[6] = {0x30, 0x31, 0x32, 0x33, 0x34, 0x35}; // Direcciones ToF
 
 
@@ -913,7 +3698,6 @@ extern int tiempo5; // tiempo en el que gira para buscar al oponente
 
 // variables que definen limites
 extern int maxd;    // limite de los sensores (mm)
-extern int limCol; // tolerancia del sensor de color e infrarrojo
 extern uint8_t dir[6]; // Direcciones I2C de los sensores ToF
 
 #endif // CONFIGURACION_H
@@ -1065,79 +3849,6 @@ FILE PATH: ./esp32-s3/components/configuracion/pines.h
     // Botones Auxiliares
     #define VIC GPIO_NUM_47
     #define DER GPIO_NUM_21
-#endif
-
-
-==========================================
-FILE PATH: ./esp32-s3/components/core/DatosT.h
-==========================================
-
-#ifndef DATOS_H
-#define DATOS_H
-
-#include <cstdint>
-
-struct Datos{
-	//variabel del estado actual
-	int estado;
-	int estrategia;
-	int inicio;
-	int evasion;
-
-	//variable de los sensores ToF
-	uint16_t ToF1;
-	uint16_t ToF2;
-	uint16_t ToF3;
-	uint16_t ToF4;
-	uint16_t ToF5;
-	uint16_t ToF6;
-
-	//variables de la fiablilidad de los sensores ToF
-	uint16_t estadoToF1;
-	uint16_t estadoToF2;
-	uint16_t estadoToF3;
-	uint16_t estadoToF4;
-	uint16_t estadoToF5;
-	uint16_t estadoToF6;
-
-	uint16_t señalTof1;
-	uint16_t señalTof2;
-	uint16_t señalTof3;
-	uint16_t señalTof4;
-	uint16_t señalTof5;
-	uint16_t señalTof6;
-
-	uint16_t ambienteToF1;
-	uint16_t ambienteToF2;
-	uint16_t ambienteToF3;
-	uint16_t ambienteToF4;
-	uint16_t ambienteToF5;
-	uint16_t ambienteToF6;
-
-	//variable de la pila
-	uint16_t bateria;
-
-	//variables de los motores
-	int16_t pwm1;
-	int16_t pwm2;
-	uint16_t drv1;
-	uint16_t drv2;
-	uint16_t drv3;
-	uint16_t drv4;
-
-	//variables del sistema
-	uint32_t tiempo;
-	uint32_t heap;
-	int wifi;
-	int ciclo;
-
-	// Variables de sensores TCRT
-	uint16_t Tcrt1;
-	uint16_t Tcrt2;
-	uint16_t Tcrt3;
-	uint16_t Tcrt4;
-};
-
 #endif
 
 
@@ -1748,6 +4459,7 @@ FILE PATH: ./esp32-s3/components/core/GestorBorde.cpp
 #include "MaquinaEstados.h"
 #include "pines.h"
 #include "driver/gpio.h"
+#include "isr_gpio.h"
 
 #define TAG "GestorBorde"
 
@@ -1769,7 +4481,7 @@ void GestorBorde::begin(MaquinaEstados* me) {
 		ESP_LOGE(TAG, "Error configuring GPIO: %d", err);
 	}
 
-	err = gpio_install_isr_service(ESP_INTR_FLAG_IRAM);
+	err = instalarServicioIsrGpio();
 	if (err != ESP_OK) {
 		ESP_LOGE(TAG, "Error installing ISR service: %d", err);
 	}
@@ -1834,7 +4546,7 @@ void GestorI2C::begin() {
     bus_config.clk_source = I2C_CLK_SRC_DEFAULT;
     bus_config.glitch_ignore_cnt = 7;
 	bus_config.intr_priority = 0;
-	bus_config.trans_queue_depth = 18;
+	bus_config.trans_queue_depth = 0;
     bus_config.flags.enable_internal_pullup = true;
 
     esp_err_t res = i2c_new_master_bus(&bus_config, &bus_handle);
@@ -1991,6 +4703,41 @@ class GestorI2C {
 
 
 ==========================================
+FILE PATH: ./esp32-s3/components/core/isr_gpio.cpp
+==========================================
+
+#include "isr_gpio.h"
+#include "driver/gpio.h"
+
+esp_err_t instalarServicioIsrGpio(void) {
+	static bool instalado = false;
+	if (instalado) {
+		return ESP_OK;
+	}
+	esp_err_t err = gpio_install_isr_service(ESP_INTR_FLAG_IRAM);
+	if (err == ESP_OK || err == ESP_ERR_INVALID_STATE) {
+		instalado = true;
+		return ESP_OK;
+	}
+	return err;
+}
+
+
+==========================================
+FILE PATH: ./esp32-s3/components/core/isr_gpio.h
+==========================================
+
+#ifndef ISR_GPIO_H
+#define ISR_GPIO_H
+
+#include "esp_err.h"
+
+esp_err_t instalarServicioIsrGpio(void);
+
+#endif
+
+
+==========================================
 FILE PATH: ./esp32-s3/components/core/MaquinaEstados.cpp
 ==========================================
 
@@ -2009,6 +4756,7 @@ FILE PATH: ./esp32-s3/components/core/MaquinaEstados.cpp
 #include "Spi.h"
 
 MaquinaEstados::MaquinaEstados(int _tiempo2, int _tiempo3, int _tiempo4, int _tiempo5, Spi* _spi):
+	tempTC(0),
 	tempTL(0),
 	tempE1(0),
 	tempE2(0),
@@ -2023,6 +4771,8 @@ MaquinaEstados::MaquinaEstados(int _tiempo2, int _tiempo3, int _tiempo4, int _ti
 	ciclo(0),
 	ini(0),
 	spi(_spi),
+	evasion(false),
+	estop(false),
 	memo_eva(0),
 	memo_TC(0),
 	memo_TL(0),
@@ -2066,6 +4816,10 @@ void MaquinaEstados::tiempo(){
 }
 
 void MaquinaEstados::logica(){
+	if(estop.load()){
+		spi->armarOrden(0, 0);
+		return;
+	}
 	//evaluar si esta en curso la maniobra de evacion
 	if(evasion){
 		spi->armarOrden(0, 0);
@@ -2079,16 +4833,21 @@ void MaquinaEstados::logica(){
 }
 
 void MaquinaEstados::nvsLeer(){
-	Nvs nvs("tiempos");
-	tiempo2 = nvs.leer("tof_corto_plazo",tiempo2);
-	tiempo3 = nvs.leer("tof_largo_plazo",tiempo3);
-	tiempo4 = nvs.leer("recta_star",tiempo4);
-	tiempo5 = nvs.leer("giro_star",tiempo5);
-	estrategia = nvs.leer("estrategia",estrategia);
+	Nvs tiempos("tiempos");
+	tiempo2 = tiempos.leer("tof_corto_plazo",tiempo2);
+	tiempo3 = tiempos.leer("tof_largo_plazo",tiempo3);
+	tiempo4 = tiempos.leer("recta_star",tiempo4);
+	tiempo5 = tiempos.leer("giro_star",tiempo5);
+	Nvs sistema("sistema");
+	estrategia = sistema.leer("estrategia",estrategia);
 }
 
 void IRAM_ATTR MaquinaEstados::definirEvasion(bool _evasion){
 	evasion = _evasion;
+}
+
+int16_t MaquinaEstados::getPwmObjetivo(int lado) const {
+	return lado == 0 ? spi->getObj_1() : spi->getObj_2();
 }
 
 //metodo que recibe la duracion del ciclo
@@ -2121,6 +4880,7 @@ FILE PATH: ./esp32-s3/components/core/MaquinaEstados.h
 #include "Spi.h"
 
 // comandos de movimiento
+#include <atomic>
 #include <cstdint>
 
 class Estrategia1;
@@ -2154,6 +4914,7 @@ class MaquinaEstados{
 		Spi* spi;
 		//variable de la evasion
 		volatile bool evasion;
+		std::atomic<bool> estop;
 
 		int memo_eva;
 
@@ -2197,95 +4958,176 @@ class MaquinaEstados{
 
 		bool getEvasion() const { return evasion; }
 
+		void setEstop(bool activo) { estop.store(activo); }
+		bool getEstop() const { return estop.load(); }
+		int16_t getPwmObjetivo(int lado) const;
+
 		//se obtiene el ciclo
 		void cicloR(int c, int i);
 
 		//metodo que entrega el estado actual
 		void datos(int* _modo, int* _estra, int* _ciclo, int* _ini);
+
+		int getEstado() const { return modo; }
+		int getEstrategia() const { return estrategia; }
+		int getCicloUs() const { return ciclo; }
+		int getInicio() const { return ini; }
 };
 #endif // !DEBUG
 
 
 ==========================================
-FILE PATH: ./esp32-s3/components/core/Nvs.cpp
+FILE PATH: ./esp32-s3/components/core/RegistroCombate.cpp
 ==========================================
 
-#include "Nvs.h"
-#include "nvs.h"
-#include "nvs_flash.h"
+#include "RegistroCombate.h"
+#include "esp_heap_caps.h"
+
+#define REGISTRO_BYTES (2u * 1024u * 1024u)
+
+RegistroCombate::RegistroCombate():
+	buffer(nullptr),
+	capacidad(0),
+	escritos(0),
+	activo(false),
+	overflow(false),
+	finalizado(false),
+	resultado(0),
+	seq_anterior(0)
+{}
+
+RegistroCombate::~RegistroCombate(){
+	if(buffer != nullptr){
+		heap_caps_free(buffer);
+		buffer = nullptr;
+	}
+}
+
+bool RegistroCombate::reservar(){
+	if(buffer != nullptr){
+		return true;
+	}
+	buffer = (Datos*)heap_caps_malloc(REGISTRO_BYTES, MALLOC_CAP_SPIRAM);
+	if(buffer == nullptr){
+		return false;
+	}
+	capacidad = REGISTRO_BYTES / sizeof(Datos);
+	return true;
+}
+
+bool RegistroCombate::iniciar(){
+	if(!reservar()){
+		return false;
+	}
+	escritos = 0;
+	overflow = false;
+	finalizado = false;
+	resultado = 0;
+	seq_anterior = 0;
+	activo = true;
+	return true;
+}
+
+void RegistroCombate::muestrear(const Datos& d){
+	if(!activo || overflow){
+		return;
+	}
+	if(escritos >= capacidad){
+		overflow = true;
+		activo = false;
+		finalizado = true;
+		resultado = 0;
+		return;
+	}
+	if(d.seq == seq_anterior){
+		return;
+	}
+	seq_anterior = d.seq;
+	buffer[escritos] = d;
+	escritos++;
+}
+
+void RegistroCombate::finalizar(uint8_t resultado){
+	activo = false;
+	finalizado = true;
+	this->resultado = resultado;
+}
+
+void RegistroCombate::reset(){
+	escritos = 0;
+	overflow = false;
+	finalizado = false;
+	resultado = 0;
+	seq_anterior = 0;
+}
+
+bool RegistroCombate::getActivo() const{
+	return activo;
+}
+
+bool RegistroCombate::getOverflow() const{
+	return overflow;
+}
+
+bool RegistroCombate::getFinalizado() const{
+	return finalizado;
+}
+
+uint8_t RegistroCombate::getResultado() const{
+	return resultado;
+}
+
+uint32_t RegistroCombate::getEscritos() const{
+	return escritos;
+}
+
+uint32_t RegistroCombate::getCapacidad() const{
+	return capacidad;
+}
+
+const Datos* RegistroCombate::getBuffer() const{
+	return buffer;
+}
+
+
+==========================================
+FILE PATH: ./esp32-s3/components/core/RegistroCombate.h
+==========================================
+
+#ifndef REGISTROCOMBATE_H
+#define REGISTROCOMBATE_H
+
 #include <cstdint>
+#include "DatosT.h"
 
-
-Nvs::Nvs(const char* _nameE){
-	nameE = _nameE;
-}
-
-
-void Nvs::guardar(const char* clave, int32_t valor){
-	//se declara el handle
-	nvs_handle_t nvs;
-
-	esp_err_t err = nvs_open_from_partition("configuracion", nameE, NVS_READWRITE, &nvs);
-	if(err == ESP_OK){
-		nvs_set_i32(nvs, clave, valor);
-		nvs_commit(nvs);
-		nvs_close(nvs);
-	}
-}
-
-int32_t Nvs::leer(const char* clave, int32_t valor){
-	//se declara el handle
-	nvs_handle_t nvs;
-
-	esp_err_t err = nvs_open_from_partition("configuracion", nameE, NVS_READWRITE, &nvs);
-	if(err == ESP_OK){
-		nvs_get_i32(nvs, clave, &valor);
-		nvs_close(nvs);
-	}
-	return valor;
-}
-
-void Nvs::guardarFloat(const char* clave, float valor){
-	//se declara el handle
-	nvs_handle_t nvs;
-	esp_err_t err = nvs_open_from_partition("configuracion", nameE, NVS_READWRITE, &nvs);
-	if(err == ESP_OK){
-		nvs_set_blob(nvs, clave, &valor, sizeof(float));
-		nvs_commit(nvs);
-		nvs_close(nvs);
-	}
-}
-
-float Nvs::leerFloat(const char* clave, float valor){
-	//se declara el handle
-	nvs_handle_t nvs;
-	esp_err_t err = nvs_open_from_partition("configuracion", nameE, NVS_READWRITE, &nvs);
-	if(err == ESP_OK){
-		size_t size = sizeof(float);
-		nvs_get_blob(nvs, clave, &valor, &size);
-		nvs_close(nvs);
-	}
-	return valor;
-}
-
-
-==========================================
-FILE PATH: ./esp32-s3/components/core/Nvs.h
-==========================================
-
-#ifndef NVS_H
-#define NVS_H
-
-#include <cstdint>
-class Nvs{
+class RegistroCombate{
 	private:
-		const char* nameE;
+		Datos* buffer;
+		uint32_t capacidad;
+		uint32_t escritos;
+		bool activo;
+		bool overflow;
+		bool finalizado;
+		uint8_t resultado;
+		uint32_t seq_anterior;
+
 	public:
-		Nvs(const char* _nameE);
-		void guardar(const char* clave, int32_t valor);
-		int32_t leer(const char* clave, int32_t valor);
-		void guardarFloat(const char* clave, float valor);
-		float leerFloat(const char* clave, float valor);
+		RegistroCombate();
+		~RegistroCombate();
+
+		bool reservar();
+		bool iniciar();
+		void muestrear(const Datos& d);
+		void finalizar(uint8_t resultado = 0);
+		void reset();
+
+		bool getActivo() const;
+		bool getOverflow() const;
+		bool getFinalizado() const;
+		uint8_t getResultado() const;
+		uint32_t getEscritos() const;
+		uint32_t getCapacidad() const;
+		const Datos* getBuffer() const;
 };
 
 #endif
@@ -2920,8 +5762,13 @@ FILE PATH: ./esp32-s3/components/sensores/SensorTof.cpp
 #include "esp_heap_caps.h"
 #include "portmacro.h"
 #include <cstddef>
-#include <system_error>
 #include "esp_task_wdt.h"
+#include "vl53l1x_platform.h"
+#include "isr_gpio.h"
+
+extern "C" {
+#include "VL53L1X_ULP_api.h"
+}
 
 static const char* TAG = "SensorToF";
 
@@ -2938,7 +5785,7 @@ SensorTof::SensorTof(GestorI2C& _i2c, const uint8_t* _dir, int _maxd):
 	rx = (uint8_t*)heap_caps_malloc(32, MALLOC_CAP_DMA | MALLOC_CAP_8BIT | MALLOC_CAP_INTERNAL);
 	for(int i = 0; i < NUM_TOF; i++){
 		dir[i] = _dir[i];
-		tof[i] = nullptr;
+		presente[i] = false;
 		listo[i] = 0;
 		data[i].distancia = 8190;
 		data[i].estado = 0;
@@ -2947,18 +5794,78 @@ SensorTof::SensorTof(GestorI2C& _i2c, const uint8_t* _dir, int _maxd):
 	}
 }
 
-SensorTof::~SensorTof() {
-	for(int i = 0; i < NUM_TOF; i++){
-		if (tof[i] != nullptr) {
-			delete tof[i];
-			tof[i] = nullptr;
+bool SensorTof::configurar(uint8_t i, bool arrancar){
+	i2c_master_dev_handle_t dev29 = i2c.get_device(0x29);
+	if(dev29 == nullptr){
+		ESP_LOGE(TAG, "Sin manejador I2C para ToF #%u", i);
+		presente[i] = false;
+		return false;
+	}
+	vl53l1x_platform_registrar(0x29, dev29);
+
+	uint16_t id = 0;
+	uint8_t estado = VL53L1X_ULP_GetSensorId(0x52, &id);
+	if(estado != 0 || id != 0xEACC){
+		ESP_LOGE(TAG, "ToF #%u ausente o modelo 0x%04X (estado 0x%02X)", i, id, estado);
+		gpio_set_level(xshut[i], 0);
+		presente[i] = false;
+		return false;
+	}
+
+	estado = VL53L1X_ULP_SensorInit(0x52);
+	if(estado != 0){
+		ESP_LOGE(TAG, "Fallo init ToF #%u (0x%02X)", i, estado);
+		gpio_set_level(xshut[i], 0);
+		presente[i] = false;
+		return false;
+	}
+
+	if(VL53L1X_ULP_SetI2CAddress(0x52, (uint8_t)(dir[i] << 1)) != 0){
+		ESP_LOGE(TAG, "Fallo remapeo ToF #%u", i);
+		gpio_set_level(xshut[i], 0);
+		presente[i] = false;
+		return false;
+	}
+
+	i2c_master_dev_handle_t dev = i2c.get_device(dir[i]);
+	if(dev == nullptr){
+		ESP_LOGE(TAG, "Sin manejador I2C para ToF #%u en 0x%02X", i, dir[i]);
+		gpio_set_level(xshut[i], 0);
+		presente[i] = false;
+		return false;
+	}
+	vl53l1x_platform_registrar(dir[i], dev);
+
+	uint16_t dev8 = (uint16_t)dir[i] << 1;
+	uint8_t config = 0;
+	config |= VL53L1X_ULP_SetInterMeasurementInMs(dev8, 50);
+	config |= VL53L1X_ULP_SetInterruptConfiguration(dev8, 0, 0);
+	if(config != 0){
+		ESP_LOGE(TAG, "Fallo configuracion ToF #%u (0x%02X)", i, config);
+		gpio_set_level(xshut[i], 0);
+		presente[i] = false;
+		return false;
+	}
+
+	presente[i] = true;
+	if(arrancar){
+		if(VL53L1X_ULP_StartRanging(dev8) != 0){
+			ESP_LOGE(TAG, "Error iniciando ranging en ToF #%u", i);
+			gpio_set_level(xshut[i], 0);
+			presente[i] = false;
+			return false;
 		}
 	}
+
+	if(arrancar){
+		ESP_LOGI(TAG, "ToF #%u listo en 0x%02X", i, dir[i]);
+	}
+	return true;
 }
 
 bool SensorTof::begin(){
 	nvsLeer();
-	bool b = true;
+	bool todos = true;
 	instancia = this;
 
 	//configuracion de los pines xshut
@@ -2971,11 +5878,6 @@ bool SensorTof::begin(){
 	}
 	gpio_config(&io_conf);
 
-	//declaracion del puntero del callack del DMA
-	i2c_master_event_callbacks_t callback = {
-		.on_trans_done = dmaCallback,
-	};
-
 	//configuracion de los pines de interrupcion
 	gpio_config_t io_conf_intp = {};
 	io_conf_intp.intr_type = GPIO_INTR_NEGEDGE;
@@ -2987,8 +5889,8 @@ bool SensorTof::begin(){
 	gpio_config(&io_conf_intp);
 
 	//instalar las interrupciones si no estan instaladas
-	esp_err_t isr_err = gpio_install_isr_service(0);
-	if (isr_err != ESP_OK && isr_err != ESP_ERR_INVALID_STATE) {
+	esp_err_t isr_err = instalarServicioIsrGpio();
+	if (isr_err != ESP_OK) {
 		ESP_LOGE(TAG, "Error instalando ISR service ToF: %s", esp_err_to_name(isr_err));
 	}
 
@@ -3003,59 +5905,25 @@ bool SensorTof::begin(){
 	}
 	vTaskDelay(pdMS_TO_TICKS(10));
 
-	for(int i = 0; i < NUM_TOF; i++){
-		gpio_set_level(xshut[i], 1);
-		vTaskDelay(pdMS_TO_TICKS(10));
-
-		espp::Vl53l::Config config;
-		config.device_address = 0x29;
-
-		//obtenemos el manejador del dispositivo para configurar el DMA
-		i2c_master_dev_handle_t dev = i2c.get_device(dir[i]);
-
-		//registramos el callback del DMA
-		i2c_master_register_event_callbacks(dev, &callback, NULL);
-
-		config.write = [this](uint8_t dev_addr, const uint8_t *data, size_t len) -> bool {
-            i2c_master_dev_handle_t dev = i2c.get_device(dev_addr);
-            if (!dev) return false;
-			return i2c_master_transmit(dev, data, len, pdMS_TO_TICKS(10)) == ESP_OK;
-		};
-		config.read = [this](uint8_t dev_addr, uint8_t *data, size_t len) -> bool {
-            i2c_master_dev_handle_t dev = i2c.get_device(dev_addr);
-            if (!dev) return false;
-			return i2c_master_receive(dev, data, len, pdMS_TO_TICKS(10)) == ESP_OK;
-		};
-
-		tof[i] = new MiVl53l(config);
-
-		std::error_code ec;
-		uint8_t nueva_dir = dir[i];
-		uint8_t payload[3] = {0x00, 0x01, (uint8_t)(nueva_dir & 0x7F)};
-
-        i2c_master_dev_handle_t dev29 = i2c.get_device(0x29);
-		if (dev29 && i2c_master_transmit(dev29, payload, 3, pdMS_TO_TICKS(10)) == ESP_OK) {
-			tof[i]->set_sensor_address(nueva_dir);
-			ESP_LOGI(TAG, "ToF #%d listo en 0x%02X", i, nueva_dir);
-		} else {
-			ESP_LOGE(TAG, "Fallo remapeo ToF #%d", i);
-			b = false;
-		}
-
-		tof[i]->set_inter_measurement_period_ms(0, ec);
-		tof[i]->set_timing_budget_ms(33, ec);
-
-		// Configurar ROI: 16x4 en la parte superior (centro 231)
-		tof[i]->set_roi(16, 4, 231);
-
-		if(!tof[i]->start_ranging(ec)){
-			ESP_LOGE(TAG, "Error iniciando ranging en ToF #%d", i);
-			b = false;
-		}
-	}
 	//creacion de la tarea
 	tarea = xTaskCreateStaticPinnedToCore(SensorTof::tareaTof, "tareaTof", sizeof(stackTof), this, 10, stackTof, &tcbTof, 0);
-	return b;
+
+	for(int i = 0; i < NUM_TOF; i++){
+		gpio_set_level(xshut[i], 1);
+		vTaskDelay(pdMS_TO_TICKS(20));
+		if(!configurar(i, true)){
+			todos = false;
+		}
+	}
+
+	int activos = 0;
+	for(int i = 0; i < NUM_TOF; i++){
+		if(presente[i]){
+			activos++;
+		}
+	}
+	ESP_LOGI(TAG, "ToF operativos: %d/%d", activos, NUM_TOF);
+	return todos;
 }
 
 void SensorTof::reasignar(){
@@ -3063,19 +5931,12 @@ void SensorTof::reasignar(){
 		gpio_set_level(xshut[i], 0);
 	}
 	vTaskDelay(pdMS_TO_TICKS(10));
+	vl53l1x_platform_limpiar();
 	for(int i = 0; i < NUM_TOF; i++){
 		gpio_set_level(xshut[i], 1);
-		vTaskDelay(pdMS_TO_TICKS(5));
-		uint8_t payload[3] = {0x00, 0x01, (uint8_t)(dir[i] & 0x7F)};
-        i2c_master_dev_handle_t dev29 = i2c.get_device(0x29);
-		if (dev29) {
-            i2c_master_transmit(dev29, payload, 3, pdMS_TO_TICKS(10));
-        }
-		std::error_code error;
-
-		if(tof[i] != nullptr){
-			tof[i]->start_ranging(error);
-		}
+		vTaskDelay(pdMS_TO_TICKS(10));
+		configurar(i, true);
+		esp_task_wdt_reset();
 	}
 	ESP_LOGI(TAG, "Reasignacion de direcciones ToF completada");
 }
@@ -3088,14 +5949,14 @@ SensorTof::TofData SensorTof::dist(uint8_t i2c_dir){
     i2c_master_dev_handle_t dev = i2c.get_device(i2c_dir);
 
 	//iniciamos lectua
-	esp_err_t fallo = dev ? i2c_master_transmit_receive(dev, tx, 2, rx, 15, 0) : ESP_FAIL;
-
-	xTaskNotifyWaitIndexed(1, 0, ULONG_MAX, NULL, pdMS_TO_TICKS(5));
+	esp_err_t fallo = dev ? i2c_master_transmit_receive(dev, tx, 2, rx, 15, 50) : ESP_FAIL;
 
     //guardamos los datos en el struct
 	TofData res;
 	res.distancia = (rx[13] << 8) | rx[14];
-	res.estado = rx[0] & 0x1F;
+	static const uint8_t estados[] = {255, 255, 255, 5, 2, 4, 1, 7, 3, 0, 255, 255, 9, 13, 255, 255, 255, 255, 10, 6, 255, 255, 11, 12};
+	uint8_t bruto = rx[0] & 0x1F;
+	res.estado = bruto < 24 ? estados[bruto] : bruto;
 	res.señal = (rx[5] << 8) | rx[6];
 	res.ambiente = (rx[7] << 8) | rx[8];
 
@@ -3103,10 +5964,7 @@ SensorTof::TofData SensorTof::dist(uint8_t i2c_dir){
 	tx[0] = 0x00;
 	tx[1] = 0x86;
 	tx[2] = 0x01;
-	esp_err_t limpiar = dev ? i2c_master_transmit(dev, tx, 3, 0) : ESP_FAIL;
-
-
-	xTaskNotifyWaitIndexed(1, 0, ULONG_MAX, NULL, pdMS_TO_TICKS(2));
+	esp_err_t limpiar = dev ? i2c_master_transmit(dev, tx, 3, 50) : ESP_FAIL;
 
 	//evaluaos errores
 	if(fallo != ESP_OK || limpiar != ESP_OK){
@@ -3130,6 +5988,10 @@ void IRAM_ATTR SensorTof::tofIntr(void* arg){
 		return;
 	}
 
+	if (!instancia->presente[tof]) {
+		return;
+	}
+
 	//se marca cual fue el sensor que dio la interrupcion
 	instancia->listo[tof] = true;
 
@@ -3150,68 +6012,68 @@ void SensorTof::tareaTof(void* pvParameters){
 
 
 	SensorTof* sensor = (SensorTof*)pvParameters;
+	int indice = 0;
 	while(true){
 		esp_task_wdt_reset();
-		ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(10));
-		//verificamos que el i2c este funcionando
-		if(!sensor->i2c.verify()){
-			vTaskDelay(pdMS_TO_TICKS(5));
-			if(sensor->dist(sensor->dir[0]).estado == 255){
-				ESP_LOGE(TAG, "direcciones perdida");
-				sensor->reasignar();
+		if(sensor->presente[indice]){
+			uint8_t lista = 0;
+			if(VL53L1X_ULP_CheckForDataReady((uint16_t)sensor->dir[indice] << 1, &lista) != 0 || lista == 0){
+				indice = (indice + 1) % NUM_TOF;
+				vTaskDelay(pdMS_TO_TICKS(8));
+				continue;
 			}
-			continue;
-		}
-		//procesamos los sensores que tengan un dato listo
-		for(int i = 0; i < NUM_TOF; i++){
-			//verificamos si el sensor tiene un dato listo
-			if(sensor->listo[i]){
-				//se recolectan los datos
-				sensor->listo[i] = 0;
-				TofData res = sensor->dist(sensor->dir[i]);
-				sensor->data[i] = res;
 
-				//validaciones y eventos
-				if(res.estado == 0 && res.distancia < sensor->maxd){
-					//evento de deteccion
-					xEventGroupSetBits(eventos, TOF_BITS[i]);
-				}else{
-					//evento de no deteccion
-					xEventGroupClearBits(eventos, TOF_BITS[i]);
-					//valor de error o fuera de rango
-					sensor->data[i].distancia = 8190;
-				}
+			TofData res = sensor->dist(sensor->dir[indice]);
+			bool valido = (res.estado == 0 || res.estado == 3 || res.estado == 6)
+				&& res.distancia > 0 && res.distancia < sensor->maxd;
+
+			portENTER_CRITICAL(&sensor->mux);
+			sensor->data[indice] = res;
+			if(!valido){
+				sensor->data[indice].distancia = 8190;
+			}
+			portEXIT_CRITICAL(&sensor->mux);
+
+			if(valido){
+				xEventGroupSetBits(eventos, TOF_BITS[indice]);
+			}else{
+				xEventGroupClearBits(eventos, TOF_BITS[indice]);
 			}
 		}
+		indice = (indice + 1) % NUM_TOF;
+		vTaskDelay(pdMS_TO_TICKS(8));
 	}
 	vTaskDelete(NULL);
 }
 
-//callback del DMA, se llama al finalizar una transferencia
-bool IRAM_ATTR SensorTof::dmaCallback(i2c_master_dev_handle_t dev, const i2c_master_event_data_t* event, void* arg){
-	//se notifica a la tarea que se ha completado una transferencia
-	BaseType_t cambioC = pdFALSE;
-	if (instancia != nullptr && instancia->tarea != NULL) {
-		xTaskNotifyIndexedFromISR(instancia->tarea, 1, 0, eNoAction, &cambioC);
-	}
-	return (cambioC == pdTRUE);
-}
-
 void SensorTof::nvsLeer(){
 	Nvs nvs("sensores");
-	maxd = nvs.leer("dist_max", maxd);
-	maxd = maxd * 10;
+	int32_t mm = nvs.leer("dist_max_mm", -1);
+	if(mm < 0){
+		int32_t cm = nvs.leer("dist_max", -1);
+		mm = cm > 0 ? cm * 10 : maxd;
+		if(mm < 100){
+			mm = 100;
+		}else if(mm > 4000){
+			mm = 4000;
+		}
+		nvs.guardar("dist_max_mm", mm);
+	}
+	if(mm < 100){
+		mm = 100;
+	}else if(mm > 4000){
+		mm = 4000;
+	}
+	maxd = mm;
 }
 
-void SensorTof::getDistancias(uint16_t* buffer){
-    for(int i=0; i<NUM_TOF; i++){
-        buffer[i] = data[i].distancia;
-		buffer[i+6] = data[i].estado;
-		buffer[i+12] = data[i].señal;
-		buffer[i+18] = data[i].ambiente;
-    }
+void SensorTof::getDatos(TofData out[NUM_TOF]){
+	portENTER_CRITICAL(&mux);
+	for(int i=0; i<NUM_TOF; i++){
+		out[i] = data[i];
+	}
+	portEXIT_CRITICAL(&mux);
 }
-
 
 
 ==========================================
@@ -3226,46 +6088,12 @@ FILE PATH: ./esp32-s3/components/sensores/SensorTof.h
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
-#include "vl53l.hpp"
 #include "GestorI2C.h"
 #include "driver/gpio.h"
-#include <system_error>
-#include <vector>
 #include "esp_attr.h"
 
 //numero de sensores ToF
 #define NUM_TOF 6
-
-class MiVl53l : public espp::Vl53l {
-	public:
-		using espp::Vl53l::Vl53l;
-		// metodo para usar el ROI
-		void set_roi(uint8_t ancho, uint8_t largo, uint8_t centro = 199) {
-			std::error_code ec;
-			//validamos el tamaño minimo del ROI
-			if (ancho < 4) {
-				ancho = 4;
-			}
-			if (largo < 4) {
-				largo = 4;
-			}
-			//validamos el tamaño maximo del ROI
-			if (ancho > 16) {
-				ancho = 16;
-			}
-			if (largo > 16) {
-				largo = 16;
-			}
-			uint8_t roi_size = ((largo - 1) << 4) | (ancho - 1);
-
-			write_reg(static_cast<espp::Vl53l::Register>(0x007F), roi_size, ec);
-			write_reg(static_cast<espp::Vl53l::Register>(0x007E), centro, ec);
-		}
-        // Metodo para actualizar la direccion I2C del sensor
-        void set_sensor_address(uint8_t addr) {
-            this->espp::BasePeripheral<espp::vl53l_register_t, true>::set_address(addr);
-        }
-};
 
 class SensorTof{
 	public:
@@ -3292,21 +6120,21 @@ class SensorTof{
 		gpio_num_t xshut[NUM_TOF];
 		//pines de interrupcion
 		gpio_num_t intp[NUM_TOF];
-		//objetos toF de la libreria
-		MiVl53l* tof[NUM_TOF];
 		//direcciones I2C
 		uint8_t dir[NUM_TOF];
+		volatile bool presente[NUM_TOF];
 		//arreglo donde se marca cual sensor tiene un dato listo
 		volatile uint8_t listo[NUM_TOF];
 		//distancia maxima
 		int maxd;
 		//variables de las lecturas de los sensores
 		TofData data[NUM_TOF];
+		portMUX_TYPE mux = portMUX_INITIALIZER_UNLOCKED;
 		//buffer de lectura del DMA
 		uint8_t* rx;
 		//buffer de escritura del DMA
 		uint8_t* tx;
-		//reasignacio de la direccion I2C de cada sensor
+		bool configurar(uint8_t i, bool arrancar);
 		void reasignar();
 		//metodo que lee si hay una distancia maxima en nvs
 		void nvsLeer();
@@ -3314,8 +6142,6 @@ class SensorTof{
 	public:
 		//constructor
 		SensorTof(GestorI2C& _i2c, const uint8_t* _dir, int _maxd);
-		//destructor
-		~SensorTof();
 		//inicializa los sensores ToF
 		bool begin();
 		//leera los valores de los sensores
@@ -3324,10 +6150,7 @@ class SensorTof{
 		static void IRAM_ATTR tofIntr(void* arg);
 		//tarea que procesara los datos
 		static void tareaTof(void* pvParameters);
-		//callback del DMA
-		static bool IRAM_ATTR dmaCallback(i2c_master_dev_handle_t dev, const i2c_master_event_data_t* event, void* arg);
-		//metodo que envia las medidas de cada sensor a la telemetria
-		void getDistancias(uint16_t* buffer);
+		void getDatos(TofData out[NUM_TOF]);
 };
 
 #endif // SENSORTOF_H
@@ -3442,6 +6265,1330 @@ static inline void rgb(int r, int g, int b = 1023) {
 
 
 ==========================================
+FILE PATH: ./esp32-s3/components/vl53l1x/vl53l1x_platform.c
+==========================================
+
+#include "vl53l1x_platform.h"
+#include "VL53L1X_ULP_platform.h"
+
+#include <stdbool.h>
+#include <string.h>
+
+#include "esp_log.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+
+#define VL53L1X_MAX_DISPOSITIVOS 8
+#define VL53L1X_ESPERA_MS 50
+
+static const char* TAG = "vl53l1x";
+
+typedef struct {
+    bool en_uso;
+    uint8_t addr7;
+    i2c_master_dev_handle_t dev;
+} vl53l1x_entrada_t;
+
+static vl53l1x_entrada_t tabla[VL53L1X_MAX_DISPOSITIVOS];
+
+static vl53l1x_entrada_t* buscar_entrada(uint8_t addr7) {
+    for (int i = 0; i < VL53L1X_MAX_DISPOSITIVOS; i++) {
+        if (tabla[i].en_uso && tabla[i].addr7 == addr7) {
+            return &tabla[i];
+        }
+    }
+    return NULL;
+}
+
+void vl53l1x_platform_registrar(uint8_t addr7, i2c_master_dev_handle_t dev) {
+    vl53l1x_entrada_t *entrada = buscar_entrada(addr7);
+    if (entrada == NULL) {
+        for (int i = 0; i < VL53L1X_MAX_DISPOSITIVOS; i++) {
+            if (!tabla[i].en_uso) {
+                entrada = &tabla[i];
+                entrada->en_uso = true;
+                entrada->addr7 = addr7;
+                break;
+            }
+        }
+    }
+    if (entrada != NULL) {
+        entrada->dev = dev;
+    }
+}
+
+void vl53l1x_platform_limpiar(void) {
+    for (int i = 0; i < VL53L1X_MAX_DISPOSITIVOS; i++) {
+        tabla[i].en_uso = false;
+        tabla[i].addr7 = 0;
+        tabla[i].dev = NULL;
+    }
+}
+
+static uint8_t leer(uint16_t dev, uint16_t reg, uint8_t *buf, size_t len) {
+    vl53l1x_entrada_t *entrada = buscar_entrada((uint8_t)(dev >> 1));
+    if (entrada == NULL || entrada->dev == NULL) {
+        return 255;
+    }
+    uint8_t direccion[2] = {(uint8_t)(reg >> 8), (uint8_t)(reg & 0xFF)};
+    esp_err_t err = i2c_master_transmit(entrada->dev, direccion, sizeof(direccion), VL53L1X_ESPERA_MS);
+    if (err != ESP_OK) {
+        ESP_LOGD(TAG, "direccion 0x%04X sin ACK en 0x%02X: %s", reg, entrada->addr7, esp_err_to_name(err));
+        return 255;
+    }
+    err = i2c_master_receive(entrada->dev, buf, len, VL53L1X_ESPERA_MS);
+    if (err != ESP_OK) {
+        ESP_LOGD(TAG, "lectura 0x%04X fallo en 0x%02X: %s", reg, entrada->addr7, esp_err_to_name(err));
+        return 255;
+    }
+    return 0;
+}
+
+static uint8_t escribir(uint16_t dev, uint16_t reg, const uint8_t *buf, size_t len) {
+    vl53l1x_entrada_t *entrada = buscar_entrada((uint8_t)(dev >> 1));
+    if (entrada == NULL || entrada->dev == NULL || len > 4) {
+        return 255;
+    }
+    uint8_t datos[6];
+    datos[0] = (uint8_t)(reg >> 8);
+    datos[1] = (uint8_t)(reg & 0xFF);
+    memcpy(&datos[2], buf, len);
+    esp_err_t err = i2c_master_transmit(entrada->dev, datos, len + 2, VL53L1X_ESPERA_MS);
+    if (err != ESP_OK) {
+        ESP_LOGD(TAG, "escritura 0x%04X fallo en 0x%02X: %s", reg, entrada->addr7, esp_err_to_name(err));
+        return 255;
+    }
+    return 0;
+}
+
+uint8_t VL53L1X_ULP_RdByte(uint16_t dev, uint16_t registerAddr, uint8_t *value) {
+    return leer(dev, registerAddr, value, 1);
+}
+
+uint8_t VL53L1X_ULP_RdWord(uint16_t dev, uint16_t registerAddr, uint16_t *value) {
+    uint8_t datos[2];
+    uint8_t estado = leer(dev, registerAddr, datos, sizeof(datos));
+    if (estado == 0) {
+        *value = (uint16_t)((datos[0] << 8) | datos[1]);
+    }
+    return estado;
+}
+
+uint8_t VL53L1X_ULP_RdDWord(uint16_t dev, uint16_t registerAddr, uint32_t *value) {
+    uint8_t datos[4];
+    uint8_t estado = leer(dev, registerAddr, datos, sizeof(datos));
+    if (estado == 0) {
+        *value = ((uint32_t)datos[0] << 24) | ((uint32_t)datos[1] << 16) |
+                 ((uint32_t)datos[2] << 8) | (uint32_t)datos[3];
+    }
+    return estado;
+}
+
+uint8_t VL53L1X_ULP_WrByte(uint16_t dev, uint16_t registerAddr, uint8_t value) {
+    return escribir(dev, registerAddr, &value, 1);
+}
+
+uint8_t VL53L1X_ULP_WrWord(uint16_t dev, uint16_t registerAddr, uint16_t value) {
+    uint8_t datos[2] = {(uint8_t)(value >> 8), (uint8_t)(value & 0xFF)};
+    return escribir(dev, registerAddr, datos, sizeof(datos));
+}
+
+uint8_t VL53L1X_ULP_WrDWord(uint16_t dev, uint16_t registerAddr, uint32_t value) {
+    uint8_t datos[4] = {
+        (uint8_t)(value >> 24),
+        (uint8_t)(value >> 16),
+        (uint8_t)(value >> 8),
+        (uint8_t)(value & 0xFF),
+    };
+    return escribir(dev, registerAddr, datos, sizeof(datos));
+}
+
+void VL53L1X_ULP_WaitMs(uint32_t TimeMs) {
+    if (TimeMs == 0) {
+        return;
+    }
+    vTaskDelay(pdMS_TO_TICKS(TimeMs));
+}
+
+
+==========================================
+FILE PATH: ./esp32-s3/components/vl53l1x/vl53l1x_platform.h
+==========================================
+
+#pragma once
+
+#include <stdint.h>
+#include "driver/i2c_master.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+void vl53l1x_platform_registrar(uint8_t addr7, i2c_master_dev_handle_t dev);
+void vl53l1x_platform_limpiar(void);
+
+#ifdef __cplusplus
+}
+#endif
+
+
+==========================================
+FILE PATH: ./esp32-s3/components/vl53l1x/VL53L1X_ULP_api.c
+==========================================
+
+/*
+ Copyright (c) 2021, STMicroelectronics - All Rights Reserved
+
+ This file : part of VL53L1X ULP and : dual licensed,
+ either 'STMicroelectronics
+ Proprietary license'
+ or 'BSD 3-clause "New" or "Revised" License' , at your option.
+
+*******************************************************************************
+
+ 'STMicroelectronics Proprietary license'
+
+*******************************************************************************
+
+ License terms: STMicroelectronics Proprietary in accordance with licensing
+ terms at www.st.com/sla0081
+
+ STMicroelectronics confidential
+ Reproduction and Communication of this document : strictly prohibited unless
+ specifically authorized in writing by STMicroelectronics.
+
+
+*******************************************************************************
+
+ Alternatively, VL53L1X ULP may be distributed under the terms of
+ 'BSD 3-clause "New" or "Revised" License', in which case the following
+ provisions apply instead of the ones mentioned above :
+
+*******************************************************************************
+
+ License terms: BSD 3-clause "New" or "Revised" License.
+
+ Redistribution and use in source and binary forms, with or without
+ modification, are permitted provided that the following conditions are met:
+
+ 1. Redistributions of source code must retain the above copyright notice, this
+ list of conditions and the following disclaimer.
+
+ 2. Redistributions in binary form must reproduce the above copyright notice,
+ this list of conditions and the following disclaimer in the documentation
+ and/or other materials provided with the distribution.
+
+ 3. Neither the name of the copyright holder nor the names of its contributors
+ may be used to endorse or promote products derived from this software
+ without specific prior written permission.
+
+ THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+ AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+ IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+ DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+ FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+ DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+ SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+ CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+ OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+*******************************************************************************
+*/
+
+/**
+ * @file  VL53L1X_ULP_api.c
+ * @brief Functions implementation
+ */
+
+#include "VL53L1X_ULP_api.h"
+#include <math.h>
+
+static const uint8_t VL53L1X_ULP_DEFAULT_CONFIGURATION[] = {
+	0x00, /* 0x2d */
+	0x00, /* 0x2e */
+	0x00, /* 0x2f */
+	0x11, /* 0x30 */
+	0x02, /* 0x31 */
+	0x00, /* 0x32 */
+	0x02, /* 0x33 */
+	0x08, /* 0x34 */
+	0x00, /* 0x35 */
+	0x08, /* 0x36 */
+	0x10, /* 0x37 */
+	0x01, /* 0x38 */
+	0x01, /* 0x39 */
+	0x00, /* 0x3a */
+	0x00, /* 0x3b */
+	0x00, /* 0x3c */
+	0x00, /* 0x3d */
+	0xff, /* 0x3e */
+	0x00, /* 0x3f */
+	0x0F, /* 0x40 */
+	0x00, /* 0x41 */
+	0x00, /* 0x42 */
+	0x00, /* 0x43 */
+	0x00, /* 0x44 */
+	0x00, /* 0x45 */
+	0x20, /* 0x46 */
+	0x0b, /* 0x47 */
+	0x00, /* 0x48 */
+	0x00, /* 0x49 */
+	0x02, /* 0x4a */
+	0x14, /* 0x4b */
+	0x21, /* 0x4c */
+	0x00, /* 0x4d */
+	0x00, /* 0x4e */
+	0x05, /* 0x4f */
+	0x00, /* 0x50 */
+	0x00, /* 0x51 */
+	0x00, /* 0x52 */
+	0x00, /* 0x53 */
+	0xc8, /* 0x54 */
+	0x00, /* 0x55 */
+	0x00, /* 0x56 */
+	0x38, /* 0x57 */
+	0xff, /* 0x58 */
+	0x01, /* 0x59 */
+	0x00, /* 0x5a */
+	0x08, /* 0x5b */
+	0x00, /* 0x5c */
+	0x00, /* 0x5d */
+	0x00, /* 0x5e */
+	0x01, /* 0x5f */
+	0x0b, /* 0x60 */
+	0x00, /* 0x61 */
+	0x02, /* 0x62 */
+	0x09, /* 0x63 */
+	0x00, /* 0x64 */
+	0xb4, /* 0x65 */
+	0x00, /* 0x66 */
+	0xbb, /* 0x67 */
+	0x08, /* 0x68 */
+	0x38, /* 0x69 */
+	0x00, /* 0x6a */
+	0x00, /* 0x6b */
+	0x00, /* 0x6c */
+	0x00, /* 0x6d */
+	0x0f, /* 0x6e */
+	0x89, /* 0x6f */
+	0x00, /* 0x70 */
+	0x00, /* 0x71 */
+	0x00, /* 0x72 */
+	0x00, /* 0x73 */
+	0x00, /* 0x74 */
+	0x00, /* 0x75 */
+	0x00, /* 0x76 */
+	0x01, /* 0x77 */
+	0x07, /* 0x78 */
+	0x05, /* 0x79 */
+	0x06, /* 0x7a */
+	0x06, /* 0x7b */
+	0x00, /* 0x7c */
+	0x00, /* 0x7d */
+	0x02, /* 0x7e */
+	0xc7, /* 0x7f */
+	0xff, /* 0x80 */
+	0x9B, /* 0x81 */
+	0x00, /* 0x82 */
+	0x00, /* 0x83 */
+	0x00, /* 0x84 */
+	0x01, /* 0x85 */
+	0x00, /* 0x86 */
+	0x00  /* 0x87 */
+};
+
+
+uint8_t VL53L1X_ULP_GetSensorId(
+		uint16_t dev,
+		uint16_t *p_id)
+{
+	uint8_t status = VL53L1X_ULP_ERROR_NONE;
+
+	status |= VL53L1X_ULP_RdWord(dev,
+			VL53L1X_ULP_IDENTIFICATION__MODEL_ID, p_id);
+	return status;
+}
+
+uint8_t VL53L1X_ULP_SetI2CAddress(
+		uint16_t dev,
+		uint8_t new_address)
+{
+	uint8_t status = VL53L1X_ULP_ERROR_NONE;
+
+	status |= VL53L1X_ULP_WrByte(dev, VL53L1X_ULP_I2C_SLAVE__DEVICE_ADDRESS,
+			(uint8_t)(new_address >> (uint8_t)1));
+	return status;
+}
+
+uint8_t VL53L1X_ULP_SensorInit(
+		uint16_t dev)
+{
+	uint8_t status = VL53L1X_ULP_ERROR_NONE;
+	uint8_t Addr, tmp;
+	uint8_t continue_loop = 1;
+	uint16_t i = 0;
+
+	do{
+		status |= VL53L1X_ULP_RdByte(dev,
+				VL53L1X_ULP_FIRMWARE__SYSTEM_STATUS, &tmp);
+
+		if(tmp == (uint8_t)0x3) /* Sensor booted */
+		{
+			continue_loop = (uint8_t)0;
+		}
+		else if(i < (uint16_t)1000)       /* Wait for boot */
+		{
+			i++;
+		}
+		else /* Timeout 1000ms reached */
+		{
+			continue_loop = (uint8_t)0;
+			status |= (uint8_t)VL53L1X_ULP_ERROR_TIMEOUT;
+		}
+		VL53L1X_ULP_WaitMs(1);
+	}while(continue_loop == (uint8_t)1);
+
+	/* Load default configuration */
+	for (Addr = (uint8_t)0x2D; Addr <= (uint8_t)0x87; Addr++)
+	{
+		status |= VL53L1X_ULP_WrByte(dev, Addr,
+				VL53L1X_ULP_DEFAULT_CONFIGURATION[
+                                  Addr - (uint8_t)0x2D]);
+	}
+
+	/* Start VHV */
+	status |= VL53L1X_ULP_WrByte(dev, VL53L1X_ULP_SYSTEM_START, (uint8_t)0x40);
+	i  = (uint8_t)0;
+	continue_loop = (uint8_t)1;
+	do{
+		status |= VL53L1X_ULP_CheckForDataReady(dev, &tmp);
+		if(tmp == (uint8_t)1) /* Data ready */
+		{
+			continue_loop = (uint8_t)0;
+		}
+		else if(i < (uint16_t)1000)       /* Wait for answer */
+		{
+			i++;
+		}
+		else /* Timeout 1000ms reached */
+		{
+			continue_loop = (uint8_t)0;
+			status |= (uint8_t)VL53L1X_ULP_ERROR_TIMEOUT;
+		}
+		VL53L1X_ULP_WaitMs(1);
+	}while(continue_loop == (uint8_t)1);
+
+	status |= VL53L1X_ULP_ClearInterrupt(dev);
+	status |= VL53L1X_ULP_StopRanging(dev);
+	status |= VL53L1X_ULP_WrByte(dev,
+			VL53L1X_ULP_VHV_CONFIG__TIMEOUT_MACROP_LOOP_BOUND,
+                        (uint8_t)0x09);
+	status |= VL53L1X_ULP_WrByte(dev, 0x0B, (uint8_t)0);
+	status |= VL53L1X_ULP_WrWord(dev, 0x0024, 0x500);
+	status |= VL53L1X_ULP_WrByte(dev, 0x81, 0b10001010);
+	status |= VL53L1X_ULP_WrByte(dev, 0x004B, 0x03);
+
+	/* Set default inter-measurement */
+	status |= VL53L1X_ULP_SetInterMeasurementInMs(dev, 1000);
+
+	return status;
+}
+
+uint8_t VL53L1X_ULP_CheckForDataReady(
+		uint16_t dev,
+		uint8_t *p_is_data_ready)
+{
+	uint8_t status = VL53L1X_ULP_ERROR_NONE;
+	uint8_t temp;
+	uint8_t int_pol;
+
+	status |= VL53L1X_ULP_RdByte(dev, VL53L1X_ULP_GPIO_HV_MUX__CTRL, &temp);
+	temp = temp & (uint8_t)0x10;
+	temp = temp >> 4;
+
+	if (temp == (uint8_t)1)
+	{
+		int_pol = (uint8_t)0;
+	}
+	else
+	{
+		int_pol = (uint8_t)1;
+	}
+
+	status |= VL53L1X_ULP_RdByte(dev, VL53L1X_ULP_GPIO__TIO_HV_STATUS, &temp);
+
+	if ((temp & (uint8_t)1) == int_pol)
+	{
+		*p_is_data_ready = (uint8_t)1;
+	}
+	else
+	{
+		*p_is_data_ready = (uint8_t)0;
+	}
+
+	return status;
+}
+
+uint8_t VL53L1X_ULP_ClearInterrupt(
+		uint16_t dev)
+{
+	uint8_t status = VL53L1X_ULP_ERROR_NONE;
+
+	status |= VL53L1X_ULP_WrByte(dev, VL53L1X_ULP_SYSTEM__INTERRUPT_CLEAR, 0x01);
+	return status;
+}
+
+uint8_t VL53L1X_ULP_StartRangingSingleShot(
+		uint16_t dev)
+{
+	uint8_t status = VL53L1X_ULP_ERROR_NONE;
+
+	status |= VL53L1X_ULP_WrByte(dev, VL53L1X_ULP_SYSTEM_START, 0x10);
+	return status;
+}
+
+uint8_t VL53L1X_ULP_StartRanging(
+		uint16_t dev)
+{
+	uint8_t status = VL53L1X_ULP_ERROR_NONE;
+
+	status |= VL53L1X_ULP_WrByte(dev, VL53L1X_ULP_SYSTEM_START, 0x40);
+	return status;
+}
+
+uint8_t VL53L1X_ULP_StopRanging(
+		uint16_t dev)
+{
+	uint8_t status = VL53L1X_ULP_ERROR_NONE;
+
+	status |= VL53L1X_ULP_WrByte(dev, VL53L1X_ULP_SYSTEM_START, 0x00);
+	return status;
+}
+
+uint8_t VL53L1X_ULP_DumpDebugData(
+		uint16_t dev,
+		uint8_t *p_measurement_status,
+		uint16_t *p_estimated_distance_mm,
+		uint16_t *p_sigma_mm,
+		uint16_t *p_signal_kcps,
+		uint16_t *p_ambient_kcps)
+{
+	uint8_t status = VL53L1X_ULP_ERROR_NONE;
+
+	uint8_t status_rtn[24] = { 255, 255, 255, 5, 2, 4, 1, 7, 3, 0,
+		255, 255, 9, 13, 255, 255, 255, 255, 10, 6,
+		255, 255, 11, 12
+	};
+
+	status |= VL53L1X_ULP_RdByte(dev, 0x0089, p_measurement_status);
+	status |= VL53L1X_ULP_RdWord(dev, 0x0096, p_estimated_distance_mm);
+	status |= VL53L1X_ULP_RdWord(dev, 0x008E, p_signal_kcps);
+	status |= VL53L1X_ULP_RdWord(dev, 0x0092, p_sigma_mm);
+	status |= VL53L1X_ULP_RdWord(dev, 0x0090, p_ambient_kcps);
+
+	(*p_signal_kcps) *= (uint16_t)8;
+	(*p_sigma_mm) /= (uint16_t)4;
+	(*p_ambient_kcps) *= (uint16_t)8;
+
+	*p_measurement_status = (*p_measurement_status) & (uint8_t)0x1F;
+	if ((*p_measurement_status) < (uint8_t)24)
+	{
+		*p_measurement_status = status_rtn[(*p_measurement_status)];
+	}
+
+	return status;
+}
+
+
+uint8_t VL53L1X_ULP_SetMacroTiming(
+		uint16_t dev,
+		uint16_t macro_timing)
+{
+	uint8_t status = VL53L1X_ULP_ERROR_NONE;
+
+	if(((uint16_t)macro_timing >= (uint16_t)1)
+			&& ((uint16_t)macro_timing <= (uint16_t)255))
+	{
+		status |= VL53L1X_ULP_WrWord(dev,
+				VL53L1X_ULP_RANGE_CONFIG_A, macro_timing);
+		status |= VL53L1X_ULP_WrWord(dev,
+				VL53L1X_ULP_RANGE_CONFIG_B,
+                                macro_timing + (uint16_t)0x1);
+	}
+	else
+	{
+		status = VL53L1X_ULP_ERROR_INVALID_ARGUMENT;
+	}
+
+	return status;
+}
+
+uint8_t VL53L1X_ULP_GetMacroTiming(
+		uint16_t dev,
+		uint16_t *p_macro_timing)
+{
+	uint8_t status = VL53L1X_ULP_ERROR_NONE;
+
+	status |= VL53L1X_ULP_RdWord(dev,
+			VL53L1X_ULP_RANGE_CONFIG_A, p_macro_timing);
+
+	return status;
+}
+
+uint8_t VL53L1X_ULP_SetInterMeasurementInMs(
+		uint16_t dev,
+		uint32_t inter_measurement_ms)
+{
+	uint8_t status = VL53L1X_ULP_ERROR_NONE;
+	uint16_t clock_pll;
+        float_t inter_measurement_factor = (float_t)1.055;
+
+	if(((uint32_t)inter_measurement_ms >= (uint32_t)10)
+			&& ((uint32_t)inter_measurement_ms <= (uint32_t)60000))
+	{
+		status |= VL53L1X_ULP_RdWord(dev,
+				VL53L1X_ULP_RESULT__OSC_CALIBRATE_VAL, &clock_pll);
+		clock_pll = clock_pll & (uint16_t)0x3FF;
+                inter_measurement_factor = inter_measurement_factor
+                        * (float_t)inter_measurement_ms
+                        * (float_t)clock_pll;
+
+		status |= VL53L1X_ULP_WrDWord(dev, VL53L1X_ULP_INTERMEASUREMENT_MS,
+				(uint32_t)inter_measurement_factor);
+	}
+	else
+	{
+		status = VL53L1X_ULP_ERROR_INVALID_ARGUMENT;
+	}
+
+	return status;
+}
+
+uint8_t VL53L1X_ULP_GetInterMeasurementInMs(
+		uint16_t dev,
+		uint32_t *p_inter_measurement_ms)
+{
+	uint8_t status = VL53L1X_ULP_ERROR_NONE;
+	uint16_t clock_pll;
+	uint32_t tmp;
+	float_t clock_pll_factor = (float_t)1.055;
+
+	status |= VL53L1X_ULP_RdDWord(dev, VL53L1X_ULP_INTERMEASUREMENT_MS, &tmp);
+	status |= VL53L1X_ULP_RdWord(dev,
+			VL53L1X_ULP_RESULT__OSC_CALIBRATE_VAL, &clock_pll);
+
+        if(clock_pll == (uint16_t)0)
+        {
+          status |= VL53L1X_ULP_ERROR_INVALID_ARGUMENT;
+        }
+        else
+        {
+          	clock_pll = clock_pll & (uint16_t)0x3FF;
+                clock_pll_factor = clock_pll_factor * (float_t)clock_pll;
+                clock_pll = (uint16_t)clock_pll_factor;
+                *p_inter_measurement_ms = (uint16_t)(tmp/(uint32_t)clock_pll);
+        }
+
+	return status;
+}
+
+uint8_t VL53L1X_ULP_SetROI(
+		uint16_t dev,
+		uint8_t roi_width)
+{
+	uint8_t tmp, status = VL53L1X_ULP_ERROR_NONE;
+
+	status |= VL53L1X_ULP_RdByte(dev, 0x013E, &tmp);
+
+	if(((roi_width >= (uint8_t)4))
+			&& ((roi_width <= (uint8_t)16)))
+	{
+		if (roi_width > (uint8_t)10)
+		{
+			tmp = (uint8_t)199;
+		}
+		status |= VL53L1X_ULP_WrByte(dev, 0x007F, tmp);
+		status |= VL53L1X_ULP_WrByte(dev, 0x0080,
+				((roi_width - (uint8_t)1) << 4)
+                                  | (roi_width - (uint8_t)1));
+	}
+	else
+	{
+		status |= VL53L1X_ULP_ERROR_INVALID_ARGUMENT;
+	}
+
+	return status;
+}
+
+uint8_t VL53L1X_ULP_GetROI(
+		uint16_t dev,
+		uint8_t *p_roi_width)
+{
+	uint8_t tmp, status = VL53L1X_ULP_ERROR_NONE;
+
+	status |= VL53L1X_ULP_RdByte(dev, 0x0080, &tmp);
+	*p_roi_width = (tmp & (uint8_t)0x0F) + (uint8_t)1;
+
+	return status;
+}
+
+uint8_t VL53L1X_ULP_SetInterruptConfiguration(
+		uint16_t dev,
+		uint16_t distance_threshold_mm,
+		uint8_t enable_interrupt_only_below_threshold)
+{
+	uint8_t tmp, status = VL53L1X_ULP_ERROR_NONE;
+
+	if(enable_interrupt_only_below_threshold == (uint8_t)0)
+	{
+		tmp = (uint8_t)0x20;
+	}
+	else
+	{
+		tmp = (uint8_t)0x0;
+	}
+
+	status |= VL53L1X_ULP_WrByte(dev,
+			VL53L1X_ULP_SYSTEM__INTERRUPT, tmp);
+	status |= VL53L1X_ULP_WrWord(dev,
+			VL53L1X_ULP_THRESH_HIGH, distance_threshold_mm);
+	status |= VL53L1X_ULP_WrWord(dev,
+			VL53L1X_ULP_THRESH_LOW, distance_threshold_mm);
+	return status;
+}
+
+uint8_t VL53L1X_ULP_GetInterruptConfiguration(
+		uint16_t dev,
+		uint16_t *p_distance_threshold_mm,
+		uint8_t *p_interrupt_enabled_only_below_threshold)
+{
+	uint8_t tmp, status = VL53L1X_ULP_ERROR_NONE;
+
+	status |= VL53L1X_ULP_RdWord(dev,
+			VL53L1X_ULP_THRESH_HIGH, p_distance_threshold_mm);
+	status |= VL53L1X_ULP_RdByte(dev,
+			VL53L1X_ULP_SYSTEM__INTERRUPT, &tmp);
+
+	if(tmp == (uint8_t)0x20)
+	{
+		*p_interrupt_enabled_only_below_threshold = 0;
+	}
+	else
+	{
+		*p_interrupt_enabled_only_below_threshold = 1;
+	}
+
+	return status;
+}
+
+uint8_t VL53L1X_ULP_SetSignalThreshold(
+		uint16_t dev,
+		uint16_t signal_kcps)
+{
+	uint8_t status = VL53L1X_ULP_ERROR_NONE;
+
+	if(((signal_kcps >= (uint16_t)1))
+			&& ((signal_kcps <= (uint16_t)16384)))
+	{
+		status |= VL53L1X_ULP_WrWord(dev,
+				VL53L1X_ULP_MIN_COUNT_RATE_RTN_LIMIT_MCPS,signal_kcps>>3);
+	}
+	else
+	{
+		status |= VL53L1X_ULP_ERROR_INVALID_ARGUMENT;
+	}
+
+	return status;
+}
+
+uint8_t VL53L1X_ULP_GetSignalThreshold(
+		uint16_t 	dev,
+		uint16_t 	*p_signal_kcps)
+{
+	uint8_t status = VL53L1X_ULP_ERROR_NONE;
+	uint16_t tmp = 0;
+
+	status |= VL53L1X_ULP_RdWord(dev,
+			VL53L1X_ULP_MIN_COUNT_RATE_RTN_LIMIT_MCPS, &tmp);
+	*p_signal_kcps = tmp <<3;
+
+	return status;
+}
+
+uint8_t VL53L1X_ULP_SetSigmaThreshold(
+		uint16_t 	dev,
+		uint16_t 	sigma_mm)
+{
+	uint8_t status = VL53L1X_ULP_ERROR_NONE;
+
+	if(sigma_mm>(uint16_t)((uint16_t)0xFFFF>>2))
+	{
+		status |= (uint8_t)VL53L1X_ULP_ERROR_INVALID_ARGUMENT;
+	}
+	else
+	{
+		status |= VL53L1X_ULP_WrWord(dev,
+			VL53L1X_ULP_RANGE_CONFIG__SIGMA_THRESH, sigma_mm<<2);
+	}
+
+	return status;
+}
+
+uint8_t VL53L1X_ULP_GetSigmaThreshold(
+		uint16_t 	 dev,
+		uint16_t 	*p_sigma_mm)
+{
+	uint8_t status = VL53L1X_ULP_ERROR_NONE;
+
+	status |= VL53L1X_ULP_RdWord(dev,
+			VL53L1X_ULP_RANGE_CONFIG__SIGMA_THRESH, p_sigma_mm);
+	*p_sigma_mm = *p_sigma_mm >> 2;
+
+	return status;
+}
+
+
+==========================================
+FILE PATH: ./esp32-s3/components/vl53l1x/VL53L1X_ULP_api.h
+==========================================
+
+/*
+* Copyright (c) 2021, STMicroelectronics - All Rights Reserved
+*
+* This file : part of VL53L1X ULP and : dual licensed,
+* either 'STMicroelectronics
+* Proprietary license'
+* or 'BSD 3-clause "New" or "Revised" License' , at your option.
+*
+********************************************************************************
+*
+* 'STMicroelectronics Proprietary license'
+*
+********************************************************************************
+*
+* License terms: STMicroelectronics Proprietary in accordance with licensing
+* terms at www.st.com/sla0081
+*
+* STMicroelectronics confidential
+* Reproduction and Communication of this document : strictly prohibited unless
+* specifically authorized in writing by STMicroelectronics.
+*
+*
+********************************************************************************
+*
+* Alternatively, VL53L1X ULP may be distributed under the terms of
+* 'BSD 3-clause "New" or "Revised" License', in which case the following
+* provisions apply instead of the ones mentioned above :
+*
+********************************************************************************
+*
+* License terms: BSD 3-clause "New" or "Revised" License.
+*
+* Redistribution and use in source and binary forms, with or without
+* modification, are permitted provided that the following conditions are met:
+*
+* 1. Redistributions of source code must retain the above copyright notice, this
+* list of conditions and the following disclaimer.
+*
+* 2. Redistributions in binary form must reproduce the above copyright notice,
+* this list of conditions and the following disclaimer in the documentation
+* and/or other materials provided with the distribution.
+*
+* 3. Neither the name of the copyright holder nor the names of its contributors
+* may be used to endorse or promote products derived from this software
+* without specific prior written permission.
+*
+* THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+* AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+* IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+* DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+* FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+* DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+* SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+* CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+* OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+* OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+*
+*
+********************************************************************************
+*
+*/
+
+/**
+ * @file  VL53L1X api.h
+ * @brief Functions definition
+ */
+
+#ifndef VL53L1X_ULP_API_H_
+#define VL53L1X_ULP_API_H_
+
+#include "VL53L1X_ULP_platform.h"
+
+#define VL53L1X_ULP_VERSION					"1.0.0"
+
+/**
+ * @brief Error types.
+ */
+
+#define VL53L1X_ULP_ERROR_NONE				((uint8_t)0U)
+#define VL53L1X_ULP_ERROR_INVALID_ARGUMENT		((uint8_t)254U)
+#define VL53L1X_ULP_ERROR_TIMEOUT			((uint8_t)255U)
+
+
+/**
+ * @brief Firmware addresses.
+ */
+
+
+#define VL53L1X_ULP_I2C_SLAVE__DEVICE_ADDRESS      ((uint16_t)0x0001)
+#define VL53L1X_ULP_VHV_CONFIG__TIMEOUT_MACROP_LOOP_BOUND  ((uint16_t)0x0008)
+#define VL53L1X_ULP_GPIO_HV_MUX__CTRL      ((uint16_t)0x0030)
+#define VL53L1X_ULP_GPIO__TIO_HV_STATUS    ((uint16_t)0x0031)
+#define VL53L1X_ULP_SYSTEM__INTERRUPT  ((uint16_t)0x0046)
+#define VL53L1X_ULP_RANGE_CONFIG_A     ((uint16_t)0x005E)
+#define VL53L1X_ULP_RANGE_CONFIG_B      ((uint16_t)0x0061)
+#define VL53L1X_ULP_RANGE_CONFIG__SIGMA_THRESH     ((uint16_t)0x0064)
+#define VL53L1X_ULP_MIN_COUNT_RATE_RTN_LIMIT_MCPS    ((uint16_t)0x0066)
+#define VL53L1X_ULP_INTERMEASUREMENT_MS ((uint16_t)0x006C)
+#define VL53L1X_ULP_THRESH_HIGH    ((uint16_t)0x0072)
+#define VL53L1X_ULP_THRESH_LOW     ((uint16_t)0x0074)
+#define VL53L1X_ULP_POWER_GO1     ((uint16_t)0x0083)
+#define VL53L1X_ULP_FIRMWARE_ENABLE     ((uint16_t)0x0085)
+#define VL53L1X_ULP_SYSTEM__INTERRUPT_CLEAR        ((uint16_t)0x0086)
+#define VL53L1X_ULP_SYSTEM_START     ((uint16_t)0x0087)
+#define VL53L1X_ULP_RESULT__RANGE_STATUS   ((uint16_t)0x0089)
+#define VL53L1X_ULP_RESULT__SPAD_NB   ((uint16_t)0x008C)
+#define VL53L1X_ULP_RESULT__SIGNAL_RATE   ((uint16_t)0x008E)
+#define VL53L1X_ULP_RESULT__AMBIENT_RATE   ((uint16_t)0x0090)
+#define VL53L1X_ULP_RESULT__SIGMA   ((uint16_t)0x0092)
+#define VL53L1X_ULP_RESULT__DISTANCE   ((uint16_t)0x0096)
+#define VL53L1X_ULP_RESULT__OSC_CALIBRATE_VAL      ((uint16_t)0x00DE)
+#define VL53L1X_ULP_FIRMWARE__SYSTEM_STATUS        ((uint16_t)0x00E5)
+#define VL53L1X_ULP_IDENTIFICATION__MODEL_ID       ((uint16_t)0x010F)
+
+/**
+ * @brief Functions definitions.
+ */
+
+/**
+ * @brief This function is used to get the sensor id of VL53L1X. The sensor id
+ * should be 0xEACC.
+ * @param (uint16_t) dev : Device address.
+ * @param (uint16_t) *p_id : Sensor id.
+ * @return (uint8_t) status : 0 if OK.
+ */
+
+uint8_t VL53L1X_ULP_GetSensorId(
+		uint16_t dev,
+		uint16_t *p_id);
+
+/**
+ * @brief This function sets a new I2C address to a sensor. It can be used for
+ * example when multiple sensors share the same I2C bus.
+ * @param (uint16_t) dev : Device to update.
+ * @param (uint8_t) new_address : New I2C address.
+ * @return (uint8_t) status : 0 if I2C address has been correctly
+ * programmed.
+ */
+
+uint8_t VL53L1X_ULP_SetI2CAddress(
+		uint16_t dev,
+		uint8_t new_address);
+
+/**
+ * @brief This function is used to initialize the sensor.
+ * @param (uint16_t) dev : Device address.
+ * @return (uint8_t) status : 0 if init is OK.
+ */
+
+uint8_t VL53L1X_ULP_SensorInit(
+		uint16_t dev);
+
+/**
+ * @brief This function check if a new data is available by polling a dedicated
+ * register.
+ * @param (uint16_t) dev : Device address.
+ * @param (uint8_t) *p_is_data_ready : Pointer containing a flag to know if a
+ * data is ready : 0 = no data ready, 1 = data ready.
+ * @return (uint8_t) status : 0 if OK.
+ */
+
+uint8_t VL53L1X_ULP_CheckForDataReady(
+		uint16_t dev,
+		uint8_t *p_is_data_ready);
+
+/**
+ * @brief This function clears the interrupt. It needs to be called after a
+ * ranging data reading to arm the interrupt for the next data ready event.
+ * @param (uint16_t) dev : Device address.
+ * @return (uint8_t) status : 0 if OK.
+ */
+
+uint8_t VL53L1X_ULP_ClearInterrupt(
+		uint16_t dev);
+
+/**
+ * @brief This function starts a ranging session for only one measurement.
+ * @param (uint16_t) dev : Device address.
+ * @return (uint8_t) status : 0 if OK.
+ */
+
+uint8_t VL53L1X_ULP_StartRangingSingleShot(
+		uint16_t dev);
+
+/**
+ * @brief This function starts a ranging session. A manual clear interrupt has
+ * to be done to restart the next measurement.
+ * @param (uint16_t) dev : Device address.
+ * @return (uint8_t) status : 0 if OK.
+ */
+
+uint8_t VL53L1X_ULP_StartRanging(
+		uint16_t dev);
+
+/**
+ * @brief This function stops the ranging in progress.
+ * @param (uint16_t) dev : Device address.
+ * @return (uint8_t) status : 0 if OK.
+ */
+
+uint8_t VL53L1X_ULP_StopRanging(
+		uint16_t dev);
+
+/**
+ * @brief This function can be used to dump the debug data (estimated distance,
+ * measurement status, etc). It is particularly useful to tune the device for a
+ * specific application. The function can be used when a new measurement is
+ * ready, after clearing the interrupt.
+ * @param (uint16_t) dev : Device address.
+ * @param (uint8_t) *p_measurement_status : Measurement status. A value equal to
+ * 0 means that the estimated distance should be close to the reality.
+ * @param (uint16_t) *p_estimated_distance_mm : Estimated target distance in mm.
+ * @param (uint8_t) *p_sigma_mm : Estimated measurements std deviation in mm.
+ * @param (uint16_t) *p_signal_kcps : Estimated signal rate of the target in kcps.
+ * @param (uint16_t) *p_signal_mm : Ambient noise from external light in kcps.
+ * @return (uint8_t) status : 0 if OK.
+ */
+
+uint8_t VL53L1X_ULP_DumpDebugData(
+		uint16_t dev,
+		uint8_t *p_measurement_status,
+		uint16_t *p_estimated_distance_mm,
+		uint16_t *p_sigma_mm,
+		uint16_t *p_signal_kcps,
+		uint16_t *p_ambient_kcps);
+
+/**
+ * @brief Macro timing is equivalent to integration time. A high value increases
+ * the maximum ranging distance and accuracy, but it also increase the power
+ * consumption. This function is used to program a new value.
+ * @param (uint16_t) dev : Device address.
+ * @param (uint16_t) macro_timing : Macro timing value. Value needs to be
+ * between 1 and 255. Default is 1 (lowest power consumption).
+ * @return (uint8_t) status : 0 if OK, or 254 if macro timing is invalid.
+ */
+
+uint8_t VL53L1X_ULP_SetMacroTiming(
+		uint16_t dev,
+		uint16_t macro_timing);
+
+/**
+ * @brief Macro timing is equivalent to integration time. A high value increases
+ * the maximum ranging distance and accuracy, but it also increase the power
+ * consumption. This function is used to get the programmed value.
+ * @param (uint16_t) dev : Device address.
+ * @param (uint16_t) *p_macro_timing : Programmed macro timing value.
+ * @return (uint8_t) status : 0 if OK.
+ */
+
+uint8_t VL53L1X_ULP_GetMacroTiming(
+		uint16_t dev,
+		uint16_t *p_macro_timing);
+
+/**
+ * @brief This function can be used to program the time between 2
+ * consecutive measurements.
+ * @param (uint16_t) dev : Device address.
+ * @param (uint32_t) inter_measurement_ms : Time in milliseconds between 2
+ * measurements. Min value is 20ms and max is 60000ms. Default is 100ms.
+ * @return (uint8_t) status : 0 if OK, or 254 if inter-measurement is invalid.
+ */
+
+uint8_t VL53L1X_ULP_SetInterMeasurementInMs(
+		uint16_t dev,
+		uint32_t inter_measurement_ms);
+
+/**
+ * @brief This function can be used to get the programmed time between 2
+ * consecutive measurements.
+ * @param (uint16_t) dev : Device address.
+ * @param (uint32_t) *p_inter_measurement_ms : Time in milliseconds between 2
+ * measurements.
+ * @return (uint8_t) status : 0 if OK.
+ */
+
+uint8_t VL53L1X_ULP_GetInterMeasurementInMs(
+		uint16_t dev,
+		uint32_t *p_inter_measurement_ms);
+
+/**
+ * @brief This function can be used to change the number of SPADs enabled. The
+ * VL53L1X uses by default a matrix of 256 SPADs which can be reduced. A
+ * reduced number of SPADs reduces the power consumption, but is also reduces
+ * the maximum ranging distance and accuracy. By default all SPADs are enabled
+ * (max ranging distance).
+ * IMPORTANT : Reducing the number of SPADs does't reduce the FOV.
+ * @param (uint16_t) dev : Device address.
+ * @param (uint8_t) roi_width : Size of ROI. The minimum width is 4 (4x4=16
+ * SPADs), and the maximum is 16 (16x16=256 SPADs).
+ * @return (uint8_t) status : 0 if OK, or 254 if roi is invalid.
+ */
+
+uint8_t VL53L1X_ULP_SetROI(
+		uint16_t dev,
+		uint8_t roi_width);
+
+/**
+ * @brief This function can be used to get the number of SPADs enabled. The
+ * VL53L1X uses by default a matrix of 256 SPADs which can be reduced. A
+ * reduced number of SPADs reduces the power consumption, but is also reduces
+ * the maximum ranging distance and accuracy. By default all SPADs are enabled
+ * (max ranging distance).
+ * IMPORTANT : Reducing the number of SPADs does't reduce the FOV.
+ * @param (uint16_t) dev : Device address.
+ * @param (uint8_t) *p_roi_width : Size of ROI.
+ * @return (uint8_t) status : 0 if OK.
+ */
+
+uint8_t VL53L1X_ULP_GetROI(
+		uint16_t dev,
+		uint8_t *p_roi_width);
+
+/**
+ * @brief This function can be used to program the interrupt. There are 2
+ * possible configurations :
+ *   - 1) Interrupt raised when a new measurement is ready, even if the distance
+ *      is wrong. It can be used to debug and tune the sensor.
+ *   - 2) Interrupt raised only when a target is detected. This is more for real
+ *     scene applications.
+ * By default the sensor is programmed for the first case, it raises an
+ * interrupt any new measurement is ready.
+ * @param (uint16_t) dev : Device address.
+ * @param (uint16_t) distance_threshold_mm : Below this threshold, the
+ * interrupt will be raised if the measurement is valid (status 0).
+ * @param (uint8_t) enable_interrupt_only_below_threshold : If this flag is set
+ * to 0, the sensor is programmed with the first configuration (raise an
+ * interrupt when a new measurement is ready). Else, the sensor is programmed
+ * to raise an interrupt ONLY when a valid distance below the threshold is
+ * reported.
+ * @return (uint8_t) status : 0 if OK.
+ */
+
+uint8_t VL53L1X_ULP_SetInterruptConfiguration(
+		uint16_t dev,
+		uint16_t distance_threshold_mm,
+		uint8_t enable_interrupt_only_below_threshold);
+
+/**
+ * @brief This function can be used to get the programmed the interrupt. There
+ * are 2 possible configurations :
+ *   - 1) Interrupt raised when a new measurement is ready, even if the distance
+ *      is wrong. It can be used to debug and tune the sensor.
+ *   - 2) Interrupt raised only when a target is detected. This is more for real
+ *     scene applications.
+ * By default the sensor is programmed for the first case, it raises an
+ * interrupt any new measurement is ready.
+ * @param (uint16_t) dev : Device address.
+ * @param (uint16_t) *p_distance_threshold_mm : Below this threshold, the
+ * interrupt will be raised if the measurement is valid (status 0).
+ * @param (uint8_t) *p_interrupt_enabled_only_below_threshold : If this flag is
+ * set to 0, the sensor is programmed with the first configuration (raise an
+ * interrupt when a new measurement is ready). Else, the sensor is programmed
+ * to raise an interrupt ONLY when a valid distance below the threshold is
+ * reported.
+ * @return (uint8_t) status : 0 if OK.
+ */
+
+uint8_t VL53L1X_ULP_GetInterruptConfiguration(
+		uint16_t dev,
+		uint16_t *p_distance_threshold_mm,
+		uint8_t *p_interrupt_enabled_only_below_threshold);
+
+/**
+ * @brief This function sets a new signal threshold in kcps. If a
+ * target has a lower signal as the programmed value, the measurement status in
+ * debug value will be equal to 2.
+ * @param (uint16_t) dev : Device address.
+ * @param (uint16_t) signal_kcps : New signal threshold in kcps. The default
+ * value is 1500 kcps. Minimum is 1 kcps, and maximum is 16384 kcps.
+ * @return (uint8_t) status : 0 if OK, or 254 if the threshold is not valid.
+ */
+
+uint8_t VL53L1X_ULP_SetSignalThreshold(
+		uint16_t dev,
+		uint16_t signal_kcps);
+
+/**
+ * @brief This function returns the current signal threshold in kcps. If a
+ * target has a lower signal as the programmed value, the measurement status in
+ * debug value will be equal to 2.
+ * @param (uint16_t) dev : Device address.
+ * @param (uint16_t) *p_signal_kcps : Pointer of signal threshold in kcps.
+ * @return (uint8_t) status : 0 if OK.
+ */
+
+uint8_t VL53L1X_ULP_GetSignalThreshold(
+		uint16_t 	dev,
+		uint16_t 	*p_signal_kcps);
+
+/**
+ * @brief This function programs a new sigma threshold. The sigma corresponds to
+ * the standard deviation of the returned pulse. If the computed sigma is above
+ * the programmed value, the measurement status in debug value will be equal to
+ * 1.
+ * @param (uint16_t) dev : Device address.
+ * @param (uint16_t) sigma_mm : New sigma threshold in mm. The default value is
+ * 45mm. Minimum is 1mm, and maximum is 16383mm.
+* @return (uint8_t) status : 0 if OK, or 254 if the threshold is not valid.
+ */
+
+uint8_t VL53L1X_ULP_SetSigmaThreshold(
+		uint16_t 	dev,
+		uint16_t 	sigma_mm);
+
+/**
+ * @brief This function gets the current sigma threshold. The sigma corresponds
+ * to the standard deviation of the returned pulse. If the computed sigma is
+ * above the programmed value, the measurement status in debug value will be
+ * equal to 1.
+ * @param (uint16_t) dev : Device address.
+ * @param (uint16_t) *p_sigma_mm : Current sigma threshold in mm.
+ * @return (uint8_t) status : 0 if OK.
+ */
+
+uint8_t VL53L1X_ULP_GetSigmaThreshold(
+		uint16_t 	 dev,
+		uint16_t 	*p_sigma_mm);
+
+#endif
+
+
+==========================================
+FILE PATH: ./esp32-s3/components/vl53l1x/VL53L1X_ULP_platform.h
+==========================================
+
+/*
+ Copyright (c) 2021, STMicroelectronics - All Rights Reserved
+
+ This file : part of VL53L1X ULP and : dual licensed,
+ either 'STMicroelectronics
+ Proprietary license'
+ or 'BSD 3-clause "New" or "Revised" License' , at your option.
+
+*******************************************************************************
+
+ 'STMicroelectronics Proprietary license'
+
+*******************************************************************************
+
+ License terms: STMicroelectronics Proprietary in accordance with licensing
+ terms at www.st.com/sla0081
+
+ STMicroelectronics confidential
+ Reproduction and Communication of this document : strictly prohibited unless
+ specifically authorized in writing by STMicroelectronics.
+
+
+*******************************************************************************
+
+ Alternatively, VL53L1X ULP may be distributed under the terms of
+ 'BSD 3-clause "New" or "Revised" License', in which case the following
+ provisions apply instead of the ones mentioned above :
+
+*******************************************************************************
+
+ License terms: BSD 3-clause "New" or "Revised" License.
+
+ Redistribution and use in source and binary forms, with or without
+ modification, are permitted provided that the following conditions are met:
+
+ 1. Redistributions of source code must retain the above copyright notice, this
+ list of conditions and the following disclaimer.
+
+ 2. Redistributions in binary form must reproduce the above copyright notice,
+ this list of conditions and the following disclaimer in the documentation
+ and/or other materials provided with the distribution.
+
+ 3. Neither the name of the copyright holder nor the names of its contributors
+ may be used to endorse or promote products derived from this software
+ without specific prior written permission.
+
+ THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+ AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+ IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+ DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+ FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+ DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+ SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+ CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+ OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+*******************************************************************************
+*/
+
+#ifndef _VL53L1X_ULP_PLATFORM_H_
+#define _VL53L1X_ULP_PLATFORM_H_
+#pragma once
+
+#include <stdint.h>
+#include <string.h>
+
+/**
+ * @brief Read 32 bits through I2C.
+ */
+
+uint8_t VL53L1X_ULP_RdDWord(uint16_t dev, uint16_t registerAddr, uint32_t *value);
+
+/**
+ * @brief Read 16 bits through I2C.
+ */
+
+uint8_t VL53L1X_ULP_RdWord(uint16_t dev, uint16_t registerAddr, uint16_t *value);
+
+/**
+ * @brief Read 8 bits through I2C.
+ */
+
+uint8_t VL53L1X_ULP_RdByte(uint16_t dev, uint16_t registerAddr, uint8_t *value);
+
+/**
+ * @brief Write 8 bits through I2C.
+ */
+
+uint8_t VL53L1X_ULP_WrByte(uint16_t dev, uint16_t registerAddr, uint8_t value);
+
+/**
+ * @brief Write 16 bits through I2C.
+ */
+
+uint8_t VL53L1X_ULP_WrWord(uint16_t dev, uint16_t RegisterAdress, uint16_t value);
+
+/**
+ * @brief Write 32 bits through I2C.
+ */
+
+uint8_t VL53L1X_ULP_WrDWord(uint16_t dev, uint16_t RegisterAdress, uint32_t value);
+
+/**
+ * @brief Wait during N milliseconds.
+ */
+
+void VL53L1X_ULP_WaitMs(uint32_t TimeMs);
+
+#endif	// _VL53L1X_ULP_PLATFORM_H_
+
+
+==========================================
 FILE PATH: ./esp32-s3/main/main.cpp
 ==========================================
 
@@ -3457,6 +7604,10 @@ FILE PATH: ./esp32-s3/main/main.cpp
 #include "GestorI2C.h"
 #include "SensorTof.h"
 #include "Telemetria.h"
+#include "RegistroCombate.h"
+#include "Almacenamiento.h"
+#include "ServidorWeb.h"
+#include "Sincronizacion.h"
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "rgb.h"
@@ -3504,18 +7655,33 @@ MaquinaEstados *me = nullptr;
 // objeto de la telemetria
 Telemetria* tm = nullptr;
 
+// objeto que registra las muestras del combate
+RegistroCombate* reg = nullptr;
+
+// objeto que persiste los combates en LittleFS
+Almacenamiento alm;
+
+// objeto del servidor web en modo prueba
+ServidorWeb* web = nullptr;
+Sincronizacion* sincro = nullptr;
+
 //handle de la tarea del robot
 TaskHandle_t th_robot = NULL;
+TaskHandle_t th_almacenamiento = NULL;
 
 //buffer para el TCB
 StaticTask_t tcbRobot;
 StaticTask_t tcbMusica;
 StaticTask_t tcbTelemetria;
+StaticTask_t tcbAlmacenamiento;
+StaticTask_t tcbWeb;
 
 //stack de las tareas
 StackType_t stackRobot[4096];
 StackType_t stackMusica[1024];
 StackType_t stackTelemetria[10240];
+StackType_t stackAlmacenamiento[8192];
+StackType_t stackWeb[4096];
 
 
 
@@ -3523,6 +7689,8 @@ StackType_t stackTelemetria[10240];
 void robot(void *pvParameters);
 void musica(void *pvParameters);
 void telemetria(void *pvParameters);
+void almacenamiento(void *pvParameters);
+void websocket(void *pvParameters);
 
 //prototipos de las funciones
 void begin();
@@ -3610,7 +7778,7 @@ void robot(void *pvParameters) {
 
 		//se calcula y envia la duracion de un ciclo
 		uint64_t Tfin = esp_timer_get_time();
-		int ciclo = (int)((Tfin - Tini)/1000);
+		int ciclo = (int)(Tfin - Tini);
 		me->cicloR(ciclo, 1);
   	}
 }
@@ -3635,9 +7803,90 @@ void musica(void *pvParameters) {
 
 
 void telemetria(void *pvParameters){
+	bool dump_pedido = false;
+	bool vic_est = false;
+	bool der_est = false;
+	uint8_t vic_cnt = 0;
+	uint8_t der_cnt = 0;
+
 	while(true){
 		//se manda la informacion actual para su procesamiento y analisis
-		tm->enviar();
+		tm->actualizar();
+		if(reg != nullptr && start){
+			if(!reg->getActivo() && !reg->getFinalizado()){
+				reg->iniciar();
+			}
+			reg->muestrear(tm->getDatos());
+
+			bool vic = (gpio_get_level(VIC) == 0);
+			bool der = (gpio_get_level(DER) == 0);
+
+			if(vic != vic_est){
+				if(++vic_cnt >= 3){
+					vic_est = vic;
+					vic_cnt = 0;
+					if(vic && reg->getActivo()){
+						reg->finalizar(1);
+					}
+				}
+			}else{
+				vic_cnt = 0;
+			}
+
+			if(der != der_est){
+				if(++der_cnt >= 3){
+					der_est = der;
+					der_cnt = 0;
+					if(der && reg->getActivo()){
+						reg->finalizar(2);
+					}
+				}
+			}else{
+				der_cnt = 0;
+			}
+
+			if(reg->getFinalizado() && !dump_pedido){
+				dump_pedido = true;
+				if(reg->getOverflow()){
+					ESP_LOGW(TAG, "registro lleno: %u muestras", (unsigned)reg->getEscritos());
+				}
+				if(th_almacenamiento != NULL){
+					xTaskNotifyGive(th_almacenamiento);
+				}
+			}
+		}
+		vTaskDelay(pdMS_TO_TICKS(20));
+	}
+}
+
+
+// ALMACENAMIENTO
+
+
+void almacenamiento(void *pvParameters){
+	while(true){
+		ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+		if(reg == nullptr){
+			continue;
+		}
+		const Datos* buf = reg->getBuffer();
+		uint32_t n = reg->getEscritos();
+		uint32_t uptime0 = (buf != nullptr && n > 0) ? buf[0].tiempo : 0;
+		if(!alm.guardarCombate(buf, n, uptime0, reg->getResultado())){
+			ESP_LOGE(TAG, "no se pudo guardar el combate");
+		}
+	}
+}
+
+
+// SERVIDOR WEB
+
+
+void websocket(void *pvParameters){
+	while(true){
+		if(web != nullptr){
+			web->difundir();
+		}
 		vTaskDelay(pdMS_TO_TICKS(100));
 	}
 }
@@ -3673,7 +7922,7 @@ void begin() {
 
 	//se inicializan pines input pullup
 	gpio_config_t io_conf_input;
-	io_conf_input.pin_bit_mask = (1ULL << INI);
+	io_conf_input.pin_bit_mask = (1ULL << INI) | (1ULL << VIC) | (1ULL << DER);
 	io_conf_input.mode = GPIO_MODE_INPUT;
 	io_conf_input.pull_up_en = GPIO_PULLUP_ENABLE;
 	io_conf_input.pull_down_en = GPIO_PULLDOWN_DISABLE;
@@ -3716,7 +7965,7 @@ void begin() {
 
 
   	pwm_rgb();
-  	rgb(1023, 800);
+  	rgb(0, 500);
 }
 
 //inicializacion del hardware
@@ -3784,6 +8033,14 @@ void begin_hardware() {
 	//se inicializa la maquina de estados
     me = new MaquinaEstados(tiempo2, tiempo3, tiempo4, tiempo5, &spi);
 
+	//se reserva una sola vez el buffer de combate en PSRAM
+	reg = new RegistroCombate();
+	if(reg->reservar()){
+		ESP_LOGI(TAG, "registro en PSRAM: %u muestras", (unsigned)reg->getCapacidad());
+	}else{
+		ESP_LOGE(TAG, "no se pudo reservar el registro en PSRAM");
+	}
+
 	//se inicializa el gestor de border
 	GestorBorde gb;
 	gb.begin(me);
@@ -3801,24 +8058,40 @@ void comunicaciones() {
 
 		//se inicializa el wifi y el MQTT
  		wi.begin();
-		wi.espera();
+		sincro = new Sincronizacion(&alm, &mq);
+		sincro->begin();
+		mq.setSincronizacion(sincro);
  		mq.begin();
 
-		tm = new Telemetria(me, &mq, &wi);
-
-		//tarea de telemetria
-		xTaskCreateStaticPinnedToCore(telemetria, "telemetria", sizeof(stackTelemetria), NULL, 1, stackTelemetria, &tcbTelemetria, 0);
 	}else{
 		ESP_LOGI(TAG, "monitor desactivado por modo combate");
 		esp_log_level_set("*", ESP_LOG_NONE);
 	}
+
+	if(!alm.montar()){
+		ESP_LOGE(TAG, "almacenamiento no disponible");
+	}
+
+	tm = new Telemetria(me, sr, &spi, &wi, modo == 0);
+
+	th_almacenamiento = xTaskCreateStaticPinnedToCore(almacenamiento, "almacenamiento", sizeof(stackAlmacenamiento), NULL, 1, stackAlmacenamiento, &tcbAlmacenamiento, 0);
+	xTaskCreateStaticPinnedToCore(telemetria, "telemetria", sizeof(stackTelemetria), NULL, 1, stackTelemetria, &tcbTelemetria, 0);
+
+	if(modo == 0){
+		web = new ServidorWeb(tm, reg, &alm, me, &wi, modo, sincro);
+		web->begin();
+		xTaskCreateStaticPinnedToCore(websocket, "websocket", sizeof(stackWeb), NULL, 1, stackWeb, &tcbWeb, 0);
+	}
+
 	spi.begin();
 	spi.enviarConfiguracion();
 }
 
 // funcion que libera la memoria de los objetos creados
 void limpiar_memoria() {
+    if (web != nullptr) { delete web; web = nullptr; }
     if (tm != nullptr) { delete tm; tm = nullptr; }
+    if (reg != nullptr) { delete reg; reg = nullptr; }
     if (me != nullptr) { delete me; me = nullptr; }
     ESP_LOGI(TAG, "Memoria de objetos liberada.");
 }
@@ -6184,6 +10457,9 @@ FILE PATH: ./stm32g4/Core/Src/Spi.cpp
 #include <cstddef>
 #include <cstdint>
 
+#define TRET_MAX 1500
+#define TRET_MIN 100
+
 volatile uint32_t velObjetivos = 0;
 volatile uint16_t adc_buffer[4] = {0};
 volatile uint16_t adc_buffer2[2] = {0};
@@ -6265,6 +10541,12 @@ uint8_t Spi::recibirReporte(uint8_t *reporte){
 
 
 		//tiempo de retroceso
+		if(conf->t_ret > TRET_MAX){
+			conf->t_ret = TRET_MAX;
+		}
+		if (conf->t_ret < TRET_MIN){
+			conf->t_ret = TRET_MIN;
+		}
 		TRetroceso = conf->t_ret;
 
 		static Ok_t ok{};
@@ -6433,6 +10715,7 @@ uint64_t ms = 0;
 uint64_t tiempo = 0;
 uint16_t TRetroceso = 1000;
 uint8_t evasion = 0;
+uint8_t dir = 0;
 
 //variables de la evacion de stall
 volatile uint32_t tiempo_st = 0;
@@ -6440,8 +10723,8 @@ uint16_t TStall = 250;
 volatile uint8_t stall = 0;
 
 //variables de la direccion del stall
-volatile uint8_t stall_dir1 = 0;
-volatile uint8_t stall_dir2 = 0;
+volatile int16_t stall_dir1 = 0;
+volatile int16_t stall_dir2 = 0;
 
 //variables de los comparadores
 uint8_t tcrt1 = 0;
@@ -6704,13 +10987,19 @@ void TIM1_BRK_TIM15_IRQHandler(void)
 	//se envia una señal al esp32
 	GPIOC->BSRR = GPIO_PIN_12;
 
-	//verifica si estamos en evacion
-	if(evasion == 1){
-		return;
-	}
-
 	//actuvar evasion
 	evasion = 1;
+
+	//reactivamos los frenos en caso de nueva evasion
+	LL_TIM_EnableBreakInputSource(TIM1, LL_TIM_BREAK_INPUT_BKIN, LL_TIM_BKIN_SOURCE_BKCOMP1);
+	LL_TIM_EnableBreakInputSource(TIM1, LL_TIM_BREAK_INPUT_BKIN, LL_TIM_BKIN_SOURCE_BKCOMP2);
+	//LL_TIM_EnableBreakInputSource(TIM1, LL_TIM_BREAK_INPUT_BKIN, LL_TIM_BKIN_SOURCE_BKCOMP3);
+	LL_TIM_EnableBreakInputSource(TIM1, LL_TIM_BREAK_INPUT_BKIN, LL_TIM_BKIN_SOURCE_BKCOMP7);
+
+	//recuperamos la interrupcion del TCRT 3
+	ADC1->ISR = ADC_ISR_AWD1;
+	ADC1->IER |= ADC_IER_AWD1IE;
+
 
 	//se guarga el estado de los comparadores
 	tcrt1 = (COMP1->CSR & COMP_CSR_VALUE) ? 1 : 0;
@@ -6753,24 +11042,68 @@ void TIM6_DAC_IRQHandler(void)
 
 		//se evalua si efectuar la evacion
 		if(evasion == 1) {
-			//apagamos el freno para poder salir de la linea
-			LL_TIM_DisableBreakInputSource(TIM1, LL_TIM_BREAK_INPUT_BKIN, LL_TIM_BKIN_SOURCE_BKCOMP1);
-			LL_TIM_DisableBreakInputSource(TIM1, LL_TIM_BREAK_INPUT_BKIN, LL_TIM_BKIN_SOURCE_BKCOMP2);
-			//LL_TIM_DisableBreakInputSource(TIM1, LL_TIM_BREAK_INPUT_BKIN, LL_TIM_BKIN_SOURCE_BKCOMP3);
-			LL_TIM_DisableBreakInputSource(TIM1, LL_TIM_BREAK_INPUT_BKIN, LL_TIM_BKIN_SOURCE_BKCOMP7);
 
 			//limpiar la bandera de freno
 			LL_TIM_ClearFlag_BRK(TIM1);
 
+			//se evalua si la direccion se mantien o cual es
+			if(COMP1->CSR & COMP_CSR_VALUE) {
+				tcrt1 = 1;
+				tcrt3 = 0;
+				tcrt4 = 0;
+			}
+			if(COMP7->CSR & COMP_CSR_VALUE) {
+				tcrt2 = 1;
+				tcrt3 = 0;
+				tcrt4 = 0;
+			}
+			if(COMP2->CSR & COMP_CSR_VALUE) {
+				tcrt4 = 1;
+				tcrt1 = 0;
+				tcrt2 = 0;
+			}
+			if((ADC1->ISR & ADC_ISR_AWD1) && (ADC1->IER & ADC_IER_AWD1IE)) {
+				tcrt3 = 1;
+				tcrt1 = 0;
+				tcrt2 = 0;
+			}
+
+			//memoria que guarda si hubo cambio de direccion
+			uint8_t cambio = (tcrt1 || tcrt2) ? 1 : ((tcrt3 || tcrt4) ? 2 : 0);
+
+			//se detecta si hubo cambio de direccion de evasion
+			if(cambio != 0 && cambio != dir){
+				dir = cambio;
+				tiempo = ms;
+			}
 
 			//secuencia de retroceso direccion a
 			if(((ms - tiempo) <= TRetroceso) && (tcrt1 == 1 || tcrt2 == 1)) {
+				//desactivamos el freno de TCRT1 y TCRT2
+				LL_TIM_DisableBreakInputSource(TIM1, LL_TIM_BREAK_INPUT_BKIN, LL_TIM_BKIN_SOURCE_BKCOMP1);
+				LL_TIM_DisableBreakInputSource(TIM1, LL_TIM_BREAK_INPUT_BKIN, LL_TIM_BKIN_SOURCE_BKCOMP7);
+
+				//activamos los sensores contrarios
+				LL_TIM_EnableBreakInputSource(TIM1, LL_TIM_BREAK_INPUT_BKIN, LL_TIM_BKIN_SOURCE_BKCOMP2);
+				ADC1->ISR = ADC_ISR_AWD1;
+				ADC1->IER |= ADC_IER_AWD1IE;
+
 				//accion de retroceso direccion a
 				TIM1->CCR1 = 1023;
 				TIM1->CCR2 = 0;
 				TIM1->CCR3 = 1023;
 				TIM1->CCR4 = 0;
 			}else if(((ms - tiempo) <= TRetroceso) && (tcrt3 == 1 || tcrt4 == 1)) {
+				//desactivamos el freno de TCRT3 y TCRT4
+				LL_TIM_DisableBreakInputSource(TIM1, LL_TIM_BREAK_INPUT_BKIN, LL_TIM_BKIN_SOURCE_BKCOMP2);
+				//LL_TIM_DisableBreakInputSource(TIM1, LL_TIM_BREAK_INPUT_BKIN, LL_TIM_BKIN_SOURCE_BKCOMP3);
+				ADC1->IER &= ~ADC_IER_AWD1IE;
+				ADC1->ISR = ADC_ISR_AWD1;
+
+				//activamos los sensores contrarios
+				LL_TIM_EnableBreakInputSource(TIM1, LL_TIM_BREAK_INPUT_BKIN, LL_TIM_BKIN_SOURCE_BKCOMP1);
+				LL_TIM_EnableBreakInputSource(TIM1, LL_TIM_BREAK_INPUT_BKIN, LL_TIM_BKIN_SOURCE_BKCOMP7);
+
 				//accion de retroceso direcionb
 				TIM1->CCR1 = 0;
 				TIM1->CCR2 = 1023;
@@ -6779,6 +11112,7 @@ void TIM6_DAC_IRQHandler(void)
 			}else{
 				//termino la evacion
 				evasion = 0;
+				dir = 0;
 				tcrt1 = 0;
 				tcrt2 = 0;
 				tcrt3 = 0;
@@ -6789,6 +11123,11 @@ void TIM6_DAC_IRQHandler(void)
 				LL_TIM_EnableBreakInputSource(TIM1, LL_TIM_BREAK_INPUT_BKIN, LL_TIM_BKIN_SOURCE_BKCOMP2);
 				//LL_TIM_EnableBreakInputSource(TIM1, LL_TIM_BREAK_INPUT_BKIN, LL_TIM_BKIN_SOURCE_BKCOMP3);
 				LL_TIM_EnableBreakInputSource(TIM1, LL_TIM_BREAK_INPUT_BKIN, LL_TIM_BKIN_SOURCE_BKCOMP7);
+
+
+				//reactivamos la interrupcion del TCRT3
+				ADC1->ISR = ADC_ISR_AWD1;
+				ADC1->IER |= ADC_IER_AWD1IE;
 
 				//limpiamos bandera
 				LL_TIM_ClearFlag_BRK(TIM1);
@@ -6842,6 +11181,8 @@ void TIM6_DAC_IRQHandler(void)
 			}else{
 				//termino la maniobra
 				stall = 0;
+				stall_dir1 = 0;
+				stall_dir2 = 0;
 				velActual_1 = 0;
 				velActual_2 = 0;
 				v1_obj = 0;
@@ -7066,8 +11407,17 @@ void ADC1_2_IRQHandler(void)
 		//se limpiar la bandera de interrupcion
 		ADC1->ISR = ADC_ISR_AWD1;
 
+		//se inicia la evacion
+		evasion = 1;
+
+		//se restablece el tiempo de evacion
+		tiempo = ms;
+
 		//se marca la deteccion
 		tcrt3 = 1;
+		tcrt1 = 0;
+		tcrt2 = 0;
+		tcrt4 = 0;
 
 		//frenado de emergencia
 		TIM1->EGR |= TIM_EGR_BG;

@@ -23,7 +23,7 @@ extern const uint8_t robot_js_end[] asm("_binary_robot_js_end");
 
 static const char* TAG = "web";
 
-ServidorWeb::ServidorWeb(Telemetria* t, RegistroCombate* r, Almacenamiento* a, MaquinaEstados* m, Wifi* w, int _modo):
+ServidorWeb::ServidorWeb(Telemetria* t, RegistroCombate* r, Almacenamiento* a, MaquinaEstados* m, Wifi* w, int _modo, Sincronizacion* _sync):
 	servidor(nullptr),
 	muxEnvio(nullptr),
 	clientes{-1, -1},
@@ -32,6 +32,7 @@ ServidorWeb::ServidorWeb(Telemetria* t, RegistroCombate* r, Almacenamiento* a, M
 	alm(a),
 	me(m),
 	wi(w),
+	sync(_sync),
 	modo(_modo)
 {}
 
@@ -176,6 +177,18 @@ static bool leerNombre(cJSON* raiz, char* destino, size_t max){
 	return destino[0] != '\0';
 }
 
+static const char* estadoSyncTexto(uint8_t estado){
+	switch((EstadoSync)estado){
+		case EstadoSync::IDLE: return "IDLE";
+		case EstadoSync::PUBLICANDO: return "PUBLICANDO";
+		case EstadoSync::ESPERANDO_ACK: return "ESPERANDO_ACK";
+		case EstadoSync::BORRANDO: return "BORRANDO";
+		case EstadoSync::COMPLETO: return "COMPLETO";
+		case EstadoSync::ERROR: return "ERROR";
+	}
+	return "IDLE";
+}
+
 static const char* codigoPerfil(ResultadoPerfil resultado){
 	switch(resultado){
 		case ResultadoPerfil::OK: return "OK";
@@ -314,6 +327,36 @@ void ServidorWeb::procesarComando(const ComandoEntrante& cmd){
 			memcpy(solicitud.nombre, nombre, sizeof(nombre));
 			if(!encolarPerfil(solicitud)){
 				enviarError(cmd.fd, requestId, comando, "OCUPADO", "", "cola de perfiles llena");
+			}
+		}
+	}else if(strcmp(comando, "LIST_MATCHES") == 0){
+		enviarMatchList(cmd.fd);
+	}else if(strcmp(comando, "SYNC_START") == 0){
+		if(me == nullptr || !me->getEstop()){
+			enviarError(cmd.fd, requestId, comando, "ROBOT_ACTIVO", "", "activa STOP antes de sincronizar");
+			cJSON_Delete(raiz);
+			return;
+		}
+		if(sync == nullptr || !sync->mqttConectado()){
+			enviarError(cmd.fd, requestId, comando, "SIN_MQTT", "", "MQTT sin conexion");
+		}else if(sync->ocupado()){
+			enviarError(cmd.fd, requestId, comando, "OCUPADO", "", "ya hay una sincronizacion en curso");
+		}else{
+			cJSON* match = cJSON_GetObjectItemCaseSensitive(raiz, "match_id");
+			if(!cJSON_IsString(match) || match->valuestring == nullptr){
+				enviarError(cmd.fd, requestId, comando, "MATCH_INVALIDO", "match_id", "se esperaba el nombre del combate");
+			}else{
+				CombateArchivo archivo;
+				if(alm == nullptr || !alm->abrirCombate(match->valuestring, &archivo)){
+					enviarError(cmd.fd, requestId, comando, "COMBATE_NO_EXISTE", "match_id", "combate no encontrado");
+				}else{
+					alm->cerrarCombate(&archivo);
+					if(!sync->solicitar(match->valuestring)){
+						enviarError(cmd.fd, requestId, comando, "OCUPADO", "", "no se pudo iniciar la sincronizacion");
+					}else{
+						enviarAck(cmd.fd, requestId, comando, "SYNC_INICIADA", false);
+					}
+				}
 			}
 		}
 	}else{
@@ -580,9 +623,11 @@ void ServidorWeb::enviarHello(int fd){
 
 	cJSON* mqtt = cJSON_AddObjectToObject(raiz, "mqtt");
 	bool sta = wi ? wi->getStaConectado() : false;
+	bool mqttConectado = sync ? sync->mqttConectado() : false;
+	int estadoSync = sync ? sync->getProgreso().estado : (int)EstadoSync::IDLE;
 	cJSON_AddBoolToObject(mqtt, "sta_connected", sta);
-	cJSON_AddBoolToObject(mqtt, "connected", false);
-	cJSON_AddStringToObject(mqtt, "sync_state", "IDLE");
+	cJSON_AddBoolToObject(mqtt, "connected", mqttConectado);
+	cJSON_AddStringToObject(mqtt, "sync_state", estadoSyncTexto((uint8_t)estadoSync));
 
 	enviar(raiz, fd);
 }
@@ -598,6 +643,64 @@ void ServidorWeb::enviarConfig(int fd, const char* requestId){
 	}
 	configuracionPublicarSnapshot(raiz);
 
+	enviar(raiz, fd);
+}
+
+void ServidorWeb::enviarMatchList(int fd){
+	if(alm == nullptr){
+		return;
+	}
+	CombateInfo info[8];
+	int total = alm->listar(info, 8);
+	cJSON* raiz = cJSON_CreateObject();
+	if(raiz == nullptr){
+		return;
+	}
+	cJSON_AddStringToObject(raiz, "type", "MATCH_LIST");
+	cJSON_AddNumberToObject(raiz, "count", total);
+	cJSON* lista = cJSON_AddArrayToObject(raiz, "matches");
+	int guardados = total < 8 ? total : 8;
+	for(int i = 0; i < guardados; i++){
+		cJSON* combate = cJSON_CreateObject();
+		cJSON_AddStringToObject(combate, "name", info[i].nombre);
+		cJSON_AddNumberToObject(combate, "bytes", info[i].bytes);
+		cJSON_AddNumberToObject(combate, "samples", info[i].muestras);
+		cJSON_AddNumberToObject(combate, "uptime0_ms", info[i].uptime0_ms);
+		cJSON_AddNumberToObject(combate, "result", info[i].resultado);
+		cJSON_AddItemToArray(lista, combate);
+	}
+	enviar(raiz, fd);
+}
+
+void ServidorWeb::enviarSyncProgress(int fd){
+	if(sync == nullptr){
+		return;
+	}
+	ProgresoSync progreso = sync->getProgreso();
+	cJSON* raiz = cJSON_CreateObject();
+	if(raiz == nullptr){
+		return;
+	}
+	cJSON_AddStringToObject(raiz, "type", "SYNC_PROGRESS");
+	cJSON_AddStringToObject(raiz, "match_id", progreso.matchId);
+	cJSON_AddStringToObject(raiz, "state", estadoSyncTexto(progreso.estado));
+	cJSON_AddNumberToObject(raiz, "chunks_sent", progreso.chunksEnviados);
+	cJSON_AddNumberToObject(raiz, "chunks_total", progreso.chunksTotal);
+	cJSON_AddNumberToObject(raiz, "bytes_sent", progreso.bytesEnviados);
+	cJSON_AddNumberToObject(raiz, "bytes_total", progreso.bytesTotal);
+	cJSON_AddStringToObject(raiz, "message", progreso.mensaje);
+	enviar(raiz, fd);
+}
+
+void ServidorWeb::enviarMqttStatus(int fd){
+	cJSON* raiz = cJSON_CreateObject();
+	if(raiz == nullptr){
+		return;
+	}
+	cJSON_AddStringToObject(raiz, "type", "MQTT_STATUS");
+	cJSON_AddBoolToObject(raiz, "connected", sync ? sync->mqttConectado() : false);
+	cJSON_AddBoolToObject(raiz, "sta_connected", wi ? wi->getStaConectado() : false);
+	cJSON_AddStringToObject(raiz, "sync_state", estadoSyncTexto(sync ? sync->getProgreso().estado : (uint8_t)EstadoSync::IDLE));
 	enviar(raiz, fd);
 }
 
@@ -676,6 +779,13 @@ void ServidorWeb::difundir(){
 	if(servidor == nullptr){
 		return;
 	}
+	static TickType_t ultimoEstado = 0;
+	TickType_t ahora = xTaskGetTickCount();
+	bool enviarEstado = (ahora - ultimoEstado) >= pdMS_TO_TICKS(500);
+	if(enviarEstado){
+		ultimoEstado = ahora;
+	}
+
 	size_t cantidad = MAX_CLIENTES + 5;
 	int fds[MAX_CLIENTES + 5];
 	if(httpd_get_client_list(servidor, &cantidad, fds) != ESP_OK){
@@ -689,7 +799,14 @@ void ServidorWeb::difundir(){
 		if(agregarCliente(fd)){
 			enviarHello(fd);
 			enviarConfig(fd);
+			enviarMatchList(fd);
+			enviarMqttStatus(fd);
+			enviarSyncProgress(fd);
 		}
 		enviarTelemetria(fd);
+		if(enviarEstado){
+			enviarMqttStatus(fd);
+			enviarSyncProgress(fd);
+		}
 	}
 }

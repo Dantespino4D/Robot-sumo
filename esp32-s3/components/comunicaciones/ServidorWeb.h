@@ -14,6 +14,7 @@
 #include "Wifi.h"
 #include "ConfiguracionRobot.h"
 #include "GestorPerfiles.h"
+#include "Sincronizacion.h"
 
 constexpr int WEB_COLA_COMANDOS = 4;
 constexpr int WEB_COLA_CONFIG = 1;
@@ -52,6 +53,7 @@ class ServidorWeb{
 		Almacenamiento* alm;
 		MaquinaEstados* me;
 		Wifi* wi;
+		Sincronizacion* sync;
 		int modo;
 
 		QueueHandle_t colaComandos = nullptr;
@@ -92,11 +94,14 @@ class ServidorWeb{
 		void enviarHello(int fd);
 		void enviarConfig(int fd, const char* requestId = nullptr);
 		void enviarTelemetria(int fd);
+		void enviarMatchList(int fd);
+		void enviarSyncProgress(int fd);
+		void enviarMqttStatus(int fd);
 		void enviarAck(int fd, const char* requestId, const char* comando, const char* resultado, bool reboot, const int16_t* pwm = nullptr);
 		void enviarError(int fd, const char* requestId, const char* comando, const char* codigo, const char* campo, const char* mensaje);
 
 	public:
-		ServidorWeb(Telemetria* t, RegistroCombate* r, Almacenamiento* a, MaquinaEstados* m, Wifi* w, int _modo);
+		ServidorWeb(Telemetria* t, RegistroCombate* r, Almacenamiento* a, MaquinaEstados* m, Wifi* w, int _modo, Sincronizacion* _sync);
 		void begin();
 		void difundir();
 };
