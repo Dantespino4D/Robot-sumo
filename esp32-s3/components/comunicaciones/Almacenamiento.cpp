@@ -165,6 +165,15 @@ uint32_t Almacenamiento::espacioLibre(){
 	return (uint32_t)(total - usado);
 }
 
+uint32_t Almacenamiento::espacioTotal(){
+	size_t total = 0;
+	size_t usado = 0;
+	if(esp_littlefs_info(PARTICION_LITTLEFS, &total, &usado) != ESP_OK){
+		return 0;
+	}
+	return (uint32_t)total;
+}
+
 bool Almacenamiento::borrarTodo(){
 	DIR* dir = opendir(RUTA_LITTLEFS);
 	if(dir == nullptr){

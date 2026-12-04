@@ -12,6 +12,7 @@
 #include "Telemetria.h"
 #include "RegistroCombate.h"
 #include "Almacenamiento.h"
+#include "ServidorWeb.h"
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "rgb.h"
@@ -65,6 +66,9 @@ RegistroCombate* reg = nullptr;
 // objeto que persiste los combates en LittleFS
 Almacenamiento alm;
 
+// objeto del servidor web en modo prueba
+ServidorWeb* web = nullptr;
+
 //handle de la tarea del robot
 TaskHandle_t th_robot = NULL;
 TaskHandle_t th_almacenamiento = NULL;
@@ -74,12 +78,14 @@ StaticTask_t tcbRobot;
 StaticTask_t tcbMusica;
 StaticTask_t tcbTelemetria;
 StaticTask_t tcbAlmacenamiento;
+StaticTask_t tcbWeb;
 
 //stack de las tareas
 StackType_t stackRobot[4096];
 StackType_t stackMusica[1024];
 StackType_t stackTelemetria[10240];
 StackType_t stackAlmacenamiento[8192];
+StackType_t stackWeb[4096];
 
 
 
@@ -88,6 +94,7 @@ void robot(void *pvParameters);
 void musica(void *pvParameters);
 void telemetria(void *pvParameters);
 void almacenamiento(void *pvParameters);
+void websocket(void *pvParameters);
 
 //prototipos de las funciones
 void begin();
@@ -261,9 +268,6 @@ void telemetria(void *pvParameters){
 
 
 void almacenamiento(void *pvParameters){
-	if(!alm.montar()){
-		ESP_LOGE(TAG, "almacenamiento no disponible");
-	}
 	while(true){
 		ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
 		if(reg == nullptr){
@@ -275,6 +279,19 @@ void almacenamiento(void *pvParameters){
 		if(!alm.guardarCombate(buf, n, uptime0, reg->getResultado())){
 			ESP_LOGE(TAG, "no se pudo guardar el combate");
 		}
+	}
+}
+
+
+// SERVIDOR WEB
+
+
+void websocket(void *pvParameters){
+	while(true){
+		if(web != nullptr){
+			web->difundir();
+		}
+		vTaskDelay(pdMS_TO_TICKS(100));
 	}
 }
 
@@ -445,7 +462,6 @@ void comunicaciones() {
 
 		//se inicializa el wifi y el MQTT
  		wi.begin();
-		wi.espera();
  		mq.begin();
 
 	}else{
@@ -453,10 +469,20 @@ void comunicaciones() {
 		esp_log_level_set("*", ESP_LOG_NONE);
 	}
 
+	if(!alm.montar()){
+		ESP_LOGE(TAG, "almacenamiento no disponible");
+	}
+
 	tm = new Telemetria(me, sr, &spi, &wi, modo == 0);
 
 	th_almacenamiento = xTaskCreateStaticPinnedToCore(almacenamiento, "almacenamiento", sizeof(stackAlmacenamiento), NULL, 1, stackAlmacenamiento, &tcbAlmacenamiento, 0);
 	xTaskCreateStaticPinnedToCore(telemetria, "telemetria", sizeof(stackTelemetria), NULL, 1, stackTelemetria, &tcbTelemetria, 0);
+
+	if(modo == 0){
+		web = new ServidorWeb(tm, reg, &alm, me, &wi, modo);
+		web->begin();
+		xTaskCreateStaticPinnedToCore(websocket, "websocket", sizeof(stackWeb), NULL, 1, stackWeb, &tcbWeb, 0);
+	}
 
 	spi.begin();
 	spi.enviarConfiguracion();
@@ -464,6 +490,7 @@ void comunicaciones() {
 
 // funcion que libera la memoria de los objetos creados
 void limpiar_memoria() {
+    if (web != nullptr) { delete web; web = nullptr; }
     if (tm != nullptr) { delete tm; tm = nullptr; }
     if (reg != nullptr) { delete reg; reg = nullptr; }
     if (me != nullptr) { delete me; me = nullptr; }

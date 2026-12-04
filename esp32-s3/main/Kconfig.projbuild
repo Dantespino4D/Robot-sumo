@@ -12,6 +12,18 @@ menu "Robot Sumo Configuration"
             default "mypassword"
             help
                 Contraseña de la red WiFi.
+
+        config WIFI_AP_SSID
+            string "WiFi AP SSID"
+            default "spinosaurus"
+            help
+                Nombre de la red de acceso directo al robot en modo prueba.
+
+        config WIFI_AP_PASSWORD
+            string "WiFi AP Password"
+            default "sumo12345"
+            help
+                Contraseña del punto de acceso del robot (mínimo 8 caracteres).
     endmenu
 
     menu "MQTT"

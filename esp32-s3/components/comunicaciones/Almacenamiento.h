@@ -24,6 +24,7 @@ class Almacenamiento{
 		bool guardarCombate(const Datos* buf, uint32_t n, uint32_t uptime0, uint8_t resultado);
 		int listarCombates();
 		uint32_t espacioLibre();
+		uint32_t espacioTotal();
 		bool borrarTodo();
 };
 

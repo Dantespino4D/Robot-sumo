@@ -8,6 +8,8 @@
 
 #define WIFI CONFIG_WIFI_SSID
 #define WIFI_PASS_CRED CONFIG_WIFI_PASSWORD
+#define WIFI_AP CONFIG_WIFI_AP_SSID
+#define WIFI_AP_PASS CONFIG_WIFI_AP_PASSWORD
 #define WIFI_CONNECTED BIT0
 
 class Wifi{
@@ -16,14 +18,12 @@ class Wifi{
 		int intentos;
 		void wifi();
 		static void evento(void* arg, esp_event_base_t base, int32_t id, void* data);
-		//metodo para el mDNS
 		static void mdns();
-		//metodo para smartconfig
-		void smart();
 	public:
 		Wifi();
 		void begin();
-		void espera();
+		bool getStaConectado();
+		int getClientesAp();
 		void signalW(int* _signal);
 };
 #endif

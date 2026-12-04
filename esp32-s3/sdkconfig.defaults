@@ -3,6 +3,9 @@
 # DO NOT commit real credentials to version control.
 CONFIG_WIFI_SSID="myssid"
 CONFIG_WIFI_PASSWORD="mypassword"
+CONFIG_WIFI_AP_SSID="spinosaurus"
+CONFIG_WIFI_AP_PASSWORD="sumo12345"
+CONFIG_HTTPD_WS_SUPPORT=y
 CONFIG_MQTT_BROKER="mqtt://192.168.1.1"
 CONFIG_MQTT_USER="robot"
 CONFIG_MQTT_PASSWORD="password"

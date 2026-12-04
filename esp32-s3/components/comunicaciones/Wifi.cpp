@@ -8,26 +8,24 @@
 #include "esp_event.h"
 #include "esp_wifi_types.h"
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include "freertos/event_groups.h"
 #include "esp_log.h"
 #include "mdns.h"
-#include "esp_smartconfig.h"
-#include "Nvs.h"
-#include "esp_system.h"
 
-const char* TAG = "wifi";
+static const char* TAG = "wifi";
 
-//constructor
 Wifi::Wifi() :
+	e(nullptr),
 	intentos(0)
 {}
 
 void Wifi::begin(){
-	//crear un grupo de eventos
 	e = xEventGroupCreate();
 
 	esp_netif_create_default_wifi_sta();
+	esp_netif_create_default_wifi_ap();
 
 	intentos = 0;
 
@@ -35,124 +33,84 @@ void Wifi::begin(){
 }
 
 void Wifi::wifi(){
-	//reservar la memoria
 	wifi_init_config_t conf = WIFI_INIT_CONFIG_DEFAULT();
-
-	//verififcar si hay algun error
 	ESP_ERROR_CHECK(esp_wifi_init(&conf));
 
 	ESP_ERROR_CHECK(esp_event_handler_instance_register(WIFI_EVENT, ESP_EVENT_ANY_ID, &Wifi::evento, this, NULL));
 	ESP_ERROR_CHECK(esp_event_handler_instance_register(IP_EVENT, IP_EVENT_STA_GOT_IP, &Wifi::evento, this, NULL));
-	ESP_ERROR_CHECK(esp_event_handler_instance_register(SC_EVENT, ESP_EVENT_ANY_ID, &Wifi::evento, this, NULL));
 
-	//se establece en modo sta
-	esp_wifi_set_mode(WIFI_MODE_STA);
-	wifi_config_t w = {};
-    strcpy((char*)w.sta.ssid, WIFI);
-    strcpy((char*)w.sta.password, WIFI_PASS_CRED);
-    w.sta.threshold.authmode = WIFI_AUTH_WPA2_PSK;
+	ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_APSTA));
 
-    ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &w));
-	esp_wifi_start();
-	//mobjeto del wifimanager
+	wifi_config_t sta = {};
+	snprintf((char*)sta.sta.ssid, sizeof(sta.sta.ssid), "%s", WIFI);
+	snprintf((char*)sta.sta.password, sizeof(sta.sta.password), "%s", WIFI_PASS_CRED);
+	sta.sta.threshold.authmode = WIFI_AUTH_WPA2_PSK;
+	ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &sta));
+
+	wifi_config_t ap = {};
+	snprintf((char*)ap.ap.ssid, sizeof(ap.ap.ssid), "%s", WIFI_AP);
+	ap.ap.ssid_len = strlen(WIFI_AP);
+	snprintf((char*)ap.ap.password, sizeof(ap.ap.password), "%s", WIFI_AP_PASS);
+	ap.ap.channel = 1;
+	ap.ap.max_connection = 2;
+	ap.ap.authmode = WIFI_AUTH_WPA2_PSK;
+	ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_AP, &ap));
+
+	ESP_ERROR_CHECK(esp_wifi_start());
 	esp_wifi_set_ps(WIFI_PS_NONE);
+
+	ESP_LOGI(TAG, "AP '%s' disponible; STA '%s' conectando en segundo plano", WIFI_AP, WIFI);
 }
 
 void Wifi::evento(void* arg, esp_event_base_t base, int32_t id, void* data){
 	Wifi* self = (Wifi*) arg;
 	if(base == WIFI_EVENT && id == WIFI_EVENT_STA_START){
-    	// INTENTAR CONECTAR Y VERIFICAR SI FALLA INMEDIATAMENTE
-    	esp_err_t err = esp_wifi_connect();
-    	if (err == ESP_ERR_WIFI_SSID) {
-        	// Si no hay SSID guardado, ir directo a SmartConfig
-        	ESP_LOGW("WIFI", "No hay credenciales guardadas. Iniciando SmartConfig...");
-        	self->smart();
-    	}
+		esp_wifi_connect();
 	}else if(base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED){
-		if(self->intentos < 5){
-			esp_wifi_connect();
-			self->intentos++;
-		}else{
-			self->smart();
+		self->intentos++;
+		xEventGroupClearBits(self->e, WIFI_CONNECTED);
+		esp_err_t err = esp_wifi_connect();
+		if(err != ESP_OK){
+			ESP_LOGW(TAG, "reintento STA %d no programado: %s", self->intentos, esp_err_to_name(err));
+		}else if(self->intentos <= 5 || (self->intentos % 20) == 0){
+			ESP_LOGW(TAG, "STA sin conexion, reintento %d; el AP sigue activo", self->intentos);
 		}
 	}else if(base == IP_EVENT && id == IP_EVENT_STA_GOT_IP){
 		self->intentos = 0;
 		self->mdns();
 		xEventGroupSetBits(self->e, WIFI_CONNECTED);
-	}else if(base == SC_EVENT && id == SC_EVENT_SCAN_DONE){
-
-	}else if(base == SC_EVENT && id == SC_EVENT_FOUND_CHANNEL){
-
-	}else if(base == SC_EVENT && id == SC_EVENT_GOT_SSID_PSWD){
-		smartconfig_event_got_ssid_pswd_t* smartC = (smartconfig_event_got_ssid_pswd_t*) data;
-		wifi_config_t wi;
-		memset(&wi, 0, sizeof(wifi_config_t));
-		wi.sta.threshold.authmode = WIFI_AUTH_WPA2_PSK;
-
-		memcpy(&wi.sta.ssid, smartC->ssid, sizeof(wi.sta.ssid));
-		memcpy(&wi.sta.password, smartC->password, sizeof(wi.sta.password));
-
-		wi.sta.bssid_set = smartC->bssid_set;
-		if (wi.sta.bssid_set == true) {
-	    	memcpy(wi.sta.bssid, smartC->bssid, sizeof(wi.sta.bssid));
-		}
-
-		esp_wifi_disconnect();
-		esp_wifi_set_config(WIFI_IF_STA, &wi);
-		esp_wifi_connect();
-	}else if(base == SC_EVENT && id == SC_EVENT_SEND_ACK_DONE){
-		esp_smartconfig_stop();
-
-	}
-
-}
-
-void Wifi::espera(){
-    ESP_LOGW(TAG, "ESPERA: El programa está pausado esperando conexión WiFi...");
-	EventBits_t bits = xEventGroupWaitBits(e, WIFI_CONNECTED, pdFALSE, pdFALSE, pdMS_TO_TICKS(20000));
-	if(bits & WIFI_CONNECTED){
-    	ESP_LOGI(TAG, "ESPERA: WiFi conectado con éxito, continuando...");
-	}else{
-		ESP_LOGE(TAG, "TIMEOUT: No se pudo conectar al WiFi. Cambiando a modo combate y reiniciando...");
-        Nvs sys("sistema");
-        sys.guardar("modo", 1);
-		extern void limpiar_memoria();
-		limpiar_memoria();
-        esp_restart();
+		ESP_LOGI(TAG, "STA conectado");
 	}
 }
 
-//metodo para inicializar el mDNS
+bool Wifi::getStaConectado(){
+	if(e == nullptr){
+		return false;
+	}
+	return (xEventGroupGetBits(e) & WIFI_CONNECTED) != 0;
+}
+
+int Wifi::getClientesAp(){
+	wifi_sta_list_t lista = {};
+	if(esp_wifi_ap_get_sta_list(&lista) != ESP_OK){
+		return 0;
+	}
+	return lista.num;
+}
+
 void Wifi::mdns(){
-	if (mdns_init() == ESP_OK) {
-        mdns_hostname_set("robot-sumo");
-        ESP_LOGI("MDNS", "Servicio iniciado: robot-sumo.local");
-    } else {
-        ESP_LOGE("MDNS", "Fallo al iniciar mDNS");
-    }
-}
-
-//funcion que gestiona las contraseñas y redes para poder conectarse a multiples redes
-void Wifi::smart(){
-	//se elige el protocologo que va a usa
-	esp_smartconfig_set_type(SC_TYPE_ESPTOUCH);
-	//se establece la configuracion
-	smartconfig_start_config_t con = SMARTCONFIG_START_CONFIG_DEFAULT();
-	//inicializar smart config
-	esp_err_t sm = esp_smartconfig_start(&con);
-	if(sm == ESP_OK){
-		ESP_LOGW("smartconfig", "========================================================");
-		ESP_LOGW("smartconfig", "SMARTCONFIG ACTIVADO: El robot no tiene internet.");
-		ESP_LOGW("smartconfig", "Por favor, usa la App 'ESPTouch' en tu celular para");
-		ESP_LOGW("smartconfig", "enviar el nombre y contraseña de tu red WiFi.");
-		ESP_LOGW("smartconfig", "========================================================");
+	if(mdns_init() == ESP_OK){
+		mdns_hostname_set("robot-sumo");
+		ESP_LOGI("MDNS", "Servicio iniciado: robot-sumo.local");
+	}else{
+		ESP_LOGE("MDNS", "Fallo al iniciar mDNS");
 	}
 }
 
 void Wifi::signalW(int* _signal){
 	wifi_ap_record_t info;
 	int signal = 0;
-	if(esp_wifi_sta_get_ap_info(&info) == ESP_OK) {
+	if(esp_wifi_sta_get_ap_info(&info) == ESP_OK){
 		signal = info.rssi;
 	}
 	*_signal = signal;
