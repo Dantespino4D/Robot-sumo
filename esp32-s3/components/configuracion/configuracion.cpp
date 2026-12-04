@@ -8,6 +8,5 @@ int tiempo4 = 2000; // tiempo que avanza en linea recta para buscar al oponente
 int tiempo5 = 500; // tiempo en el que gira para buscar al oponente
 
 // variables que definen limites
-int maxd = 400;    // limite de los sensores (mm)
-int limCol = 200; // tolerancia del sensor de color e infrarrojo
+int maxd = 2000;   // limite de los sensores (mm)
 uint8_t dir[6] = {0x30, 0x31, 0x32, 0x33, 0x34, 0x35}; // Direcciones ToF

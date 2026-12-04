@@ -809,6 +809,48 @@ input[type="range"]::-webkit-slider-thumb:hover {
   transform: scale(0.9);
 }
 
+.btn-estop.activo {
+  background-color: #7a0000;
+  box-shadow: 0 0 0 8px rgba(255,0,0,0.25);
+}
+
+.btn-resume {
+  position: fixed;
+  bottom: 120px;
+  right: 30px;
+  width: 80px;
+  height: 44px;
+  border-radius: 22px;
+  background-color: var(--safe);
+  color: #fff;
+  font-weight: 900;
+  font-size: 0.85em;
+  border: 3px solid #fff;
+  box-shadow: 0 8px 16px rgba(0, 255, 0, 0.25);
+  cursor: pointer;
+  z-index: 10000;
+}
+
+.btn-resume:active {
+  transform: scale(0.95);
+}
+
+.aviso-config {
+  color: var(--warning);
+  font-size: 0.85em;
+  margin: 0 0 12px 0;
+}
+
+.nota-pendiente {
+  color: var(--warning);
+  font-size: 0.75em;
+  margin-left: 6px;
+}
+
+[data-pendiente] {
+  opacity: 0.55;
+}
+
 /* NVS Profile Manager */
 .nvs-profile-manager {
   background-color: rgba(0,0,0,0.2);

@@ -9,6 +9,7 @@
 #include "Spi.h"
 
 // comandos de movimiento
+#include <atomic>
 #include <cstdint>
 
 class Estrategia1;
@@ -42,6 +43,7 @@ class MaquinaEstados{
 		Spi* spi;
 		//variable de la evasion
 		volatile bool evasion;
+		std::atomic<bool> estop;
 
 		int memo_eva;
 
@@ -84,6 +86,10 @@ class MaquinaEstados{
 		void definirEvasion(bool _evasion);
 
 		bool getEvasion() const { return evasion; }
+
+		void setEstop(bool activo) { estop.store(activo); }
+		bool getEstop() const { return estop.load(); }
+		int16_t getPwmObjetivo(int lado) const;
 
 		//se obtiene el ciclo
 		void cicloR(int c, int i);

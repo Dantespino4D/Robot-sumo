@@ -302,8 +302,23 @@ void SensorTof::tareaTof(void* pvParameters){
 
 void SensorTof::nvsLeer(){
 	Nvs nvs("sensores");
-	maxd = nvs.leer("dist_max", maxd);
-	maxd = maxd * 10;
+	int32_t mm = nvs.leer("dist_max_mm", -1);
+	if(mm < 0){
+		int32_t cm = nvs.leer("dist_max", -1);
+		mm = cm > 0 ? cm * 10 : maxd;
+		if(mm < 100){
+			mm = 100;
+		}else if(mm > 4000){
+			mm = 4000;
+		}
+		nvs.guardar("dist_max_mm", mm);
+	}
+	if(mm < 100){
+		mm = 100;
+	}else if(mm > 4000){
+		mm = 4000;
+	}
+	maxd = mm;
 }
 
 void SensorTof::getDatos(TofData out[NUM_TOF]){

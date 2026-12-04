@@ -16,11 +16,12 @@
 <div class="dashboard-wrapper">
 		<form id="configuracion" class="modern-form">
 		<h2>Configuración</h2>
+		<p class="aviso-config">Para guardar cambios, activa STOP. El robot se reinicia al aplicar. Modo predeterminado: Combate (la web se desactiva); selecciona Prueba solo para una prueba deliberada.</p>
 		
 		<details class="config-group" open>
 			<summary>Motores y Velocidades</summary>
-			<div class="input-row">
-				<label for="stall">Umbral de stall</label>
+			<div class="input-row" data-pendiente="H6">
+				<label for="stall">Umbral de stall <span class="nota-pendiente">No implementado</span></label>
 				<input type="number" id="stall" name="stall" min="0" max="3" value="2">
 			</div>
 			
@@ -84,8 +85,8 @@
 				</div>
 			</div>
 
-			<div class="slider-row">
-				<label>Velocidad de evasión (I / D)</label>
+			<div class="slider-row" data-pendiente="H6">
+				<label>Velocidad de evasión (I / D) <span class="nota-pendiente">No implementado</span></label>
 				<div class="slider-group">
 					<input type="range" id="range_evasion_i" min="-1023" max="1023" step="10" value="950">
 					<input type="number" id="evasion_i" name="evasion_i" min="-1023" max="1023" value="950">
@@ -96,8 +97,8 @@
 				</div>
 			</div>
 
-			<div class="slider-row">
-				<label>Velocidad de huida (I / D)</label>
+			<div class="slider-row" data-pendiente="H6">
+				<label>Velocidad de huida (I / D) <span class="nota-pendiente">No implementado</span></label>
 				<div class="slider-group">
 					<input type="range" id="range_huida_i" min="-1023" max="1023" step="10" value="950">
 					<input type="number" id="huida_i" name="huida_i" min="-1023" max="1023" value="950">
@@ -131,12 +132,12 @@
 				<label for="giro_estrella">Giro búsqueda estrella</label>
 				<input type="number" id="giro_estrella" name="giro_estrella" step="50" min="0" max="10000" value="500">
 			</div>
-			<div class="input-row">
-				<label for="T_stall">Tiempo de stall</label>
+			<div class="input-row" data-pendiente="H6">
+				<label for="T_stall">Tiempo de stall <span class="nota-pendiente">No implementado</span></label>
 				<input type="number" id="T_stall" name="T_stall" step="50" min="0" max="10000" value="250">
 			</div>
-			<div class="input-row">
-				<label for="evasion">Tiempo de evasión</label>
+			<div class="input-row" data-pendiente="H6">
+				<label for="evasion">Tiempo de evasión <span class="nota-pendiente">No implementado</span></label>
 				<input type="number" id="evasion" name="evasion" step="50" min="0" max="10000" value="1000">
 			</div>
 		</details>
@@ -146,15 +147,15 @@
 			<div class="slider-row single">
 				<label>Distancia máxima detección (mm)</label>
 				<div class="slider-group">
-					<input type="range" id="range_distancia_maxima" min="0" max="1000" step="10" value="400">
-					<input type="number" id="distancia_maxima" name="distancia_maxima" min="0" max="1000" value="400">
+					<input type="range" id="range_distancia_maxima" min="100" max="4000" step="10" value="2000">
+					<input type="number" id="distancia_maxima" name="distancia_maxima" min="100" max="4000" value="2000">
 				</div>
 			</div>
 			<div class="slider-row single">
-				<label>Umbral detección línea TCRT</label>
+				<label>Umbral detección línea TCRT (ADC 12 bits)</label>
 				<div class="slider-group">
-					<input type="range" id="range_umbral_linea" min="0" max="1000" step="5" value="50">
-					<input type="number" id="umbral_linea" name="umbral_linea" min="0" max="1000" value="50">
+					<input type="range" id="range_umbral_color" min="0" max="4095" step="5" value="1000">
+					<input type="number" id="umbral_color" name="umbral_color" min="0" max="4095" value="1000">
 				</div>
 			</div>
 		</details>
@@ -165,7 +166,7 @@
 				<label for="modo">Modo de funcionamiento</label>
 				<select id="modo" name="modo">
 					<option value="0">Prueba</option>
-					<option value="1">Combate</option>
+					<option value="1" selected>Combate</option>
 				</select>
 			</div>
 			<div class="input-row">
@@ -180,9 +181,8 @@
 			<div class="input-row">
 				<label for="estrategia">Estrategia de combate</label>
 				<select id="estrategia" name="estrategia">
-					<option value="0">Estrategia prototipo</option>
-					<option value="1">Estrategia 1</option>
-					<option value="2">Estrategia 2</option>
+					<option value="0">Estrategia 1</option>
+					<option value="1">Estrategia 2</option>
 				</select>
 			</div>
 		</details>
@@ -355,6 +355,7 @@
 </div> <!-- .dashboard-wrapper -->
 
 	<!-- E-Stop Flotante -->
+	<button id="btn-resume" class="btn-resume" hidden>▶ RESUME</button>
 	<button id="btn-estop" class="btn-estop">🛑 STOP</button>
 
 </body>

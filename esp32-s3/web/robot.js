@@ -41,6 +41,149 @@ const telemetryState = {
 const dato = (valor, sufijo = '') => Number.isFinite(valor) ? `${valor}${sufijo}` : '--';
 const distanciaValida = valor => Number.isFinite(valor) && valor > 0 && valor < 8190;
 
+let requestSeq = 0;
+const solicitudes = new Map();
+
+function mostrarToast(texto, tipo = 'safe') {
+	const toast = document.getElementById('toast');
+	if (!toast) return;
+	const fondo = tipo === 'danger' ? 'var(--danger)'
+		: tipo === 'warning' ? 'var(--warning)'
+		: tipo === 'accent' ? 'var(--accent)'
+		: 'var(--safe)';
+	toast.textContent = texto;
+	toast.style.backgroundColor = fondo;
+	toast.style.color = tipo === 'warning' ? '#000' : '#fff';
+	toast.classList.remove('hidden');
+	clearTimeout(mostrarToast._timer);
+	mostrarToast._timer = setTimeout(() => toast.classList.add('hidden'), 5000);
+}
+
+function nuevoRequestId() {
+	return String(++requestSeq);
+}
+
+function enviarOrden(tipo, payload) {
+	if (!ws || ws.readyState !== WebSocket.OPEN) {
+		mostrarToast('Sin conexión con el robot.', 'warning');
+		return null;
+	}
+	const request_id = nuevoRequestId();
+	solicitudes.set(request_id, { tipo, ts: Date.now() });
+	const mensaje = { type: tipo, request_id };
+	if (payload !== undefined) mensaje.payload = payload;
+	ws.send(JSON.stringify(mensaje));
+	return request_id;
+}
+
+function valorNum(id) {
+	const el = document.getElementById(id);
+	return el ? Number(el.value) : 0;
+}
+
+function construirPayload() {
+	return {
+		motores: {
+			normal: { izq: valorNum('normal_i'), der: valorNum('normal_d') },
+			ataque: { izq: valorNum('ataque_i'), der: valorNum('ataque_d') },
+			pronunciado: { izq: valorNum('pronunciado_i'), der: valorNum('pronunciado_d') },
+			maximo: { izq: valorNum('max_i'), der: valorNum('max_d') },
+			giro: { izq: valorNum('giro_i'), der: valorNum('giro_d') }
+		},
+		tiempos: {
+			tof_corto_plazo: valorNum('memoria_CT'),
+			tof_largo_plazo: valorNum('memoria_LT'),
+			retroceso: valorNum('retroceso'),
+			recta_star: valorNum('recta_estrella'),
+			giro_star: valorNum('giro_estrella')
+		},
+		sensores: {
+			dist_max_mm: valorNum('distancia_maxima'),
+			umbral_color: valorNum('umbral_color')
+		},
+		sistema: {
+			modo: valorNum('modo'),
+			monitor: valorNum('monitor'),
+			estrategia: valorNum('estrategia')
+		}
+	};
+}
+
+function setFormValue(id, valor) {
+	if (valor === null || valor === undefined || valor === '') return;
+	const numero = Number(valor);
+	if (!Number.isFinite(numero)) return;
+	const el = document.getElementById(id);
+	if (el) el.value = String(numero);
+	const range = document.getElementById(`range_${id}`);
+	if (range) range.value = String(numero);
+}
+
+function aplicarConfigSnapshot(d) {
+	const m = d.motores || {};
+	const mapa = {
+		normal_i: m.normal?.izq, normal_d: m.normal?.der,
+		ataque_i: m.ataque?.izq, ataque_d: m.ataque?.der,
+		pronunciado_i: m.pronunciado?.izq, pronunciado_d: m.pronunciado?.der,
+		max_i: m.maximo?.izq, max_d: m.maximo?.der,
+		giro_i: m.giro?.izq, giro_d: m.giro?.der
+	};
+	Object.entries(mapa).forEach(([id, valor]) => setFormValue(id, valor));
+
+	const t = d.tiempos || {};
+	setFormValue('memoria_CT', t.tof_corto_plazo);
+	setFormValue('memoria_LT', t.tof_largo_plazo);
+	setFormValue('retroceso', t.retroceso);
+	setFormValue('recta_estrella', t.recta_star);
+	setFormValue('giro_estrella', t.giro_star);
+
+	const s = d.sensores || {};
+	setFormValue('distancia_maxima', s.dist_max_mm);
+	setFormValue('umbral_color', s.umbral_color);
+
+	const sys = d.sistema || {};
+	setFormValue('monitor', sys.monitor);
+	setFormValue('estrategia', sys.estrategia);
+}
+
+function actualizarEstop() {
+	const activo = telemetryState.fsm.estop === true;
+	const btnEstop = document.getElementById('btn-estop');
+	const btnResume = document.getElementById('btn-resume');
+	if (btnEstop) btnEstop.classList.toggle('activo', activo);
+	if (btnResume) btnResume.hidden = !activo;
+}
+
+function manejarAck(d) {
+	const id = String(d.request_id ?? '');
+	const pendiente = solicitudes.get(id);
+	solicitudes.delete(id);
+	const comando = d.command || pendiente?.tipo || '';
+	if (comando === 'ESTOP') {
+		telemetryState.fsm.estop = true;
+		actualizarEstop();
+		const pwm = Array.isArray(d.pwm_objetivo) ? d.pwm_objetivo.join(' / ') : '--';
+		mostrarToast(`STOP activo. PWM objetivo: ${pwm}`, 'danger');
+	} else if (comando === 'RESUME') {
+		telemetryState.fsm.estop = false;
+		actualizarEstop();
+		mostrarToast('RESUME aplicado.', 'safe');
+	} else if (comando === 'SET_CONFIG') {
+		mostrarToast(d.reboot ? 'Configuración guardada. El robot se reinicia…' : 'Configuración guardada.', 'safe');
+	} else {
+		mostrarToast('Orden confirmada.', 'safe');
+	}
+}
+
+function manejarError(d) {
+	const id = String(d.request_id ?? '');
+	solicitudes.delete(id);
+	const btn = document.getElementById('aplicar');
+	if (btn) btn.disabled = false;
+	const campo = d.field ? ` [${d.field}]` : '';
+	mostrarToast(`${d.code || 'ERROR'}: ${d.message || 'orden rechazada'}${campo}`, 'warning');
+}
+
 
 // ==========================================
 // ACTUALIZAR INTERFAZ
@@ -242,6 +385,8 @@ function updateTelemetryUI() {
 		setEl(`tof-sig-${id}`, dato(t.sig));
 		setEl(`tof-amb-${id}`, dato(t.amb));
 	});
+
+	actualizarEstop();
 }
 
 function actualizarConexion() {
@@ -272,6 +417,9 @@ function aplicarHello(d) {
 	}
 	if (d.mqtt) {
 		telemetryState.mqttConnected = d.mqtt.connected === true;
+	}
+	if (typeof d.estop === 'boolean') {
+		telemetryState.fsm.estop = d.estop;
 	}
 	updateTelemetryUI();
 }
@@ -339,11 +487,15 @@ function initWebSocket() {
 	ws.onopen = () => {
 		telemetryState.conectado = true;
 		telemetryState.ultimoPaquete = Date.now();
+		const btn = document.getElementById('aplicar');
+		if (btn) btn.disabled = false;
 		actualizarConexion();
+		ws.send(JSON.stringify({ type: 'GET_CONFIG', request_id: nuevoRequestId() }));
 	};
 
 	ws.onclose = () => {
 		telemetryState.conectado = false;
+		solicitudes.clear();
 		actualizarConexion();
 		setTimeout(initWebSocket, 2000);
 	};
@@ -355,6 +507,12 @@ function initWebSocket() {
 				aplicarTelemetria(data);
 			} else if (data.type === 'HELLO') {
 				aplicarHello(data);
+			} else if (data.type === 'CONFIG_SNAPSHOT') {
+				aplicarConfigSnapshot(data);
+			} else if (data.type === 'ACK') {
+				manejarAck(data);
+			} else if (data.type === 'ERROR') {
+				manejarError(data);
 			}
 		} catch (e) {
 			console.error('Error parseando JSON:', e);
@@ -367,7 +525,6 @@ function initWebSocket() {
 // ==========================================
 function setupFormUX() {
 	const form = document.getElementById('configuracion');
-	const toast = document.getElementById('toast');
 
 	// Sliders
 	document.querySelectorAll('.slider-group').forEach(group => {
@@ -379,29 +536,34 @@ function setupFormUX() {
 		}
 	});
 
+	document.querySelectorAll('[data-pendiente]').forEach(bloque => {
+		bloque.querySelectorAll('input, select, button').forEach(el => {
+			el.disabled = true;
+			el.title = 'No implementado todavía';
+		});
+	});
+
 	const selectModo = document.getElementById('modo');
 	if (selectModo) {
-		selectModo.value = "1";
+		selectModo.value = '1';
 	}
 
 	if (form) {
 		form.addEventListener('submit', (e) => {
 			e.preventDefault();
-			const formData = new FormData(form);
-			const configObj = Object.fromEntries(formData.entries());
-			configObj.reboot = true;
-
-			const modoTexto = configObj.modo === "1" ? "combate" : "prueba";
-
-			if (ws && ws.readyState === WebSocket.OPEN) {
-				ws.send(JSON.stringify({ type: "SET_CONFIG", payload: configObj }));
+			const payload = construirPayload();
+			if (payload.sistema.modo === 1) {
+				const continuar = confirm('Se guardará en modo Combate y la web se desactivará. Para recuperarla, mantén INI presionado al arrancar. ¿Continuar?');
+				if (!continuar) return;
 			}
-
-			toast.textContent = `Solicitud de configuración enviada (modo ${modoTexto}).`;
-			toast.style.backgroundColor = "var(--accent)";
-			toast.style.color = "#fff";
-			toast.classList.remove('hidden');
-			setTimeout(() => { toast.classList.add('hidden'); }, 4000);
+			const btn = document.getElementById('aplicar');
+			if (btn) btn.disabled = true;
+			const id = enviarOrden('SET_CONFIG', payload);
+			if (!id) {
+				if (btn) btn.disabled = false;
+				return;
+			}
+			mostrarToast('Guardando configuración…', 'warning');
 		});
 	}
 
@@ -409,11 +571,7 @@ function setupFormUX() {
 	const btnTig = document.getElementById('btn-sync-tig');
 	if (btnTig) {
 		btnTig.addEventListener('click', () => {
-			toast.textContent = "La sincronización MQTT estará disponible en el hito H8.";
-			toast.style.backgroundColor = "var(--warning)";
-			toast.style.color = "#000";
-			toast.classList.remove('hidden');
-			setTimeout(() => { toast.classList.add('hidden'); }, 4000);
+			mostrarToast('La sincronización MQTT estará disponible en el hito H8.', 'warning');
 		});
 	}
 
@@ -421,14 +579,18 @@ function setupFormUX() {
 	const btnEstop = document.getElementById('btn-estop');
 	if (btnEstop) {
 		btnEstop.addEventListener('click', () => {
-			if (ws && ws.readyState === WebSocket.OPEN) {
-				ws.send(JSON.stringify({ type: "ESTOP" }));
+			if (enviarOrden('ESTOP')) {
+				mostrarToast('Enviando STOP…', 'warning');
 			}
-			toast.textContent = "ESTOP enviado al robot.";
-			toast.style.backgroundColor = "var(--danger)";
-			toast.style.color = "#fff";
-			toast.classList.remove('hidden');
-			setTimeout(() => { toast.classList.add('hidden'); }, 5000);
+		});
+	}
+
+	const btnResume = document.getElementById('btn-resume');
+	if (btnResume) {
+		btnResume.addEventListener('click', () => {
+			if (enviarOrden('RESUME')) {
+				mostrarToast('Enviando RESUME…', 'warning');
+			}
 		});
 	}
 
@@ -436,8 +598,7 @@ function setupFormUX() {
 	const btnExport = document.getElementById('btn-export');
 	if (btnExport) {
 		btnExport.addEventListener('click', () => {
-			const formData = new FormData(form);
-			const configObj = Object.fromEntries(formData.entries());
+			const configObj = construirPayload();
 			const dataStr = "data:text/json;charset=utf-8," + encodeURIComponent(JSON.stringify(configObj, null, 2));
 			const downloadAnchorNode = document.createElement('a');
 			downloadAnchorNode.setAttribute("href", dataStr);
@@ -445,10 +606,7 @@ function setupFormUX() {
 			document.body.appendChild(downloadAnchorNode);
 			downloadAnchorNode.click();
 			downloadAnchorNode.remove();
-			toast.textContent = "💾 Perfil Exportado Exitosamente";
-			toast.style.backgroundColor = "var(--safe)";
-			toast.classList.remove('hidden');
-			setTimeout(() => { toast.classList.add('hidden'); }, 3000);
+			mostrarToast('Perfil exportado.', 'safe');
 		});
 	}
 
@@ -465,11 +623,7 @@ function setupFormUX() {
 			reader.onload = (e) => {
 				try {
 					JSON.parse(e.target.result);
-					toast.textContent = "Importación y perfiles NVS disponibles en el hito H7.";
-					toast.style.backgroundColor = "var(--warning)";
-					toast.style.color = "#000";
-					toast.classList.remove('hidden');
-					setTimeout(() => { toast.classList.add('hidden'); }, 4000);
+					mostrarToast('Importación y perfiles NVS disponibles en el hito H7.', 'warning');
 				} catch (err) {
 					console.error("Error parseando JSON", err);
 					alert("Archivo JSON inválido");
@@ -484,11 +638,7 @@ function setupFormUX() {
 	const btnLoadNvs = document.getElementById('btn-load-nvs');
 	if (btnLoadNvs && nvsSelect) {
 		btnLoadNvs.addEventListener('click', () => {
-			toast.textContent = "La carga de perfiles NVS estará disponible en el hito H7.";
-			toast.style.backgroundColor = "var(--warning)";
-			toast.style.color = "#000";
-			toast.classList.remove('hidden');
-			setTimeout(() => { toast.classList.add('hidden'); }, 4000);
+			mostrarToast('La carga de perfiles NVS estará disponible en el hito H7.', 'warning');
 		});
 	}
 }

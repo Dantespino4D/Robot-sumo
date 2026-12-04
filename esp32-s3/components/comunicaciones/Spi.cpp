@@ -101,7 +101,13 @@ void Spi::enviarConfiguracion(){
 	conf->inicio[1] = HEADER_2;
 	conf->inicio[2] = HEADER_3;
 	conf->id = ID_CONF;
-	conf->u_limite = sensores.leer("umbral_color", 1000);//valor por defecto a definir en el futuro
+	int32_t umbral = sensores.leer("umbral_color", 1000);
+	if(umbral < 0){
+		umbral = 0;
+	}else if(umbral > 4095){
+		umbral = 4095;
+	}
+	conf->u_limite = (uint16_t)umbral;
 	conf->t_ret = tiempos.leer("retroceso", 1000);//valor por defecto a definir en el futuro
 
 	//validacion de cotas
@@ -114,6 +120,7 @@ void Spi::enviarConfiguracion(){
 		conf->t_ret = TRET_MAX;
 	}
 	conf->final = crc8((uint8_t*)conf, sizeof(Conf_t) - 1);
+	ESP_LOGI(TAG, "conf enviada: umbral=%u retroceso=%u", conf->u_limite, conf->t_ret);
 	enviarRecibir((uint8_t*)conf, rx, sizeof(Conf_t));
 }
 

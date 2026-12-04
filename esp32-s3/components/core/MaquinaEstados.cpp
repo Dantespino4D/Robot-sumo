@@ -13,6 +13,7 @@
 #include "Spi.h"
 
 MaquinaEstados::MaquinaEstados(int _tiempo2, int _tiempo3, int _tiempo4, int _tiempo5, Spi* _spi):
+	tempTC(0),
 	tempTL(0),
 	tempE1(0),
 	tempE2(0),
@@ -27,6 +28,8 @@ MaquinaEstados::MaquinaEstados(int _tiempo2, int _tiempo3, int _tiempo4, int _ti
 	ciclo(0),
 	ini(0),
 	spi(_spi),
+	evasion(false),
+	estop(false),
 	memo_eva(0),
 	memo_TC(0),
 	memo_TL(0),
@@ -70,6 +73,10 @@ void MaquinaEstados::tiempo(){
 }
 
 void MaquinaEstados::logica(){
+	if(estop.load()){
+		spi->armarOrden(0, 0);
+		return;
+	}
 	//evaluar si esta en curso la maniobra de evacion
 	if(evasion){
 		spi->armarOrden(0, 0);
@@ -83,16 +90,21 @@ void MaquinaEstados::logica(){
 }
 
 void MaquinaEstados::nvsLeer(){
-	Nvs nvs("tiempos");
-	tiempo2 = nvs.leer("tof_corto_plazo",tiempo2);
-	tiempo3 = nvs.leer("tof_largo_plazo",tiempo3);
-	tiempo4 = nvs.leer("recta_star",tiempo4);
-	tiempo5 = nvs.leer("giro_star",tiempo5);
-	estrategia = nvs.leer("estrategia",estrategia);
+	Nvs tiempos("tiempos");
+	tiempo2 = tiempos.leer("tof_corto_plazo",tiempo2);
+	tiempo3 = tiempos.leer("tof_largo_plazo",tiempo3);
+	tiempo4 = tiempos.leer("recta_star",tiempo4);
+	tiempo5 = tiempos.leer("giro_star",tiempo5);
+	Nvs sistema("sistema");
+	estrategia = sistema.leer("estrategia",estrategia);
 }
 
 void IRAM_ATTR MaquinaEstados::definirEvasion(bool _evasion){
 	evasion = _evasion;
+}
+
+int16_t MaquinaEstados::getPwmObjetivo(int lado) const {
+	return lado == 0 ? spi->getObj_1() : spi->getObj_2();
 }
 
 //metodo que recibe la duracion del ciclo

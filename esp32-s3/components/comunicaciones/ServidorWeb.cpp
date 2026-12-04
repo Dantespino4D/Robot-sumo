@@ -1,10 +1,8 @@
 #include "ServidorWeb.h"
-#include "configuracion.h"
-#include "Velocidades.h"
-#include "Estados.h"
-#include "Nvs.h"
+#include "ConfiguracionRobot.h"
 #include "esp_log.h"
 #include "esp_system.h"
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 
@@ -19,8 +17,9 @@ extern const uint8_t robot_js_end[] asm("_binary_robot_js_end");
 
 #define BANDERA_INICIO (1u << 0)
 #define BANDERA_EVASION (1u << 1)
+#define BANDERA_STOP (1u << 2)
 #define MAX_CLIENTES 2
-#define WS_MAX 1024
+#define WS_MAX WEB_COMANDO_MAX
 
 static const char* TAG = "web";
 
@@ -86,6 +85,148 @@ void ServidorWeb::quitarCliente(int fd){
 	portEXIT_CRITICAL(&muxClientes);
 }
 
+bool ServidorWeb::encolarComando(int fd, const uint8_t* datos, size_t largo){
+	if(colaComandos == nullptr || datos == nullptr || largo > WEB_COMANDO_MAX){
+		return false;
+	}
+	ComandoEntrante cmd;
+	cmd.fd = fd;
+	cmd.largo = (uint16_t)largo;
+	memcpy(cmd.texto, datos, largo);
+	cmd.texto[largo] = '\0';
+	return xQueueSend(colaComandos, &cmd, 0) == pdTRUE;
+}
+
+static void leerRequestId(cJSON* raiz, char* destino, size_t largo){
+	destino[0] = '\0';
+	cJSON* item = cJSON_GetObjectItemCaseSensitive(raiz, "request_id");
+	if(cJSON_IsString(item) && item->valuestring != nullptr){
+		snprintf(destino, largo, "%s", item->valuestring);
+	}else if(cJSON_IsNumber(item)){
+		snprintf(destino, largo, "%.0f", item->valuedouble);
+	}
+}
+
+void ServidorWeb::enviarAck(int fd, const char* requestId, const char* comando, const char* resultado, bool reboot, const int16_t* pwm){
+	cJSON* raiz = cJSON_CreateObject();
+	if(raiz == nullptr){
+		return;
+	}
+	cJSON_AddStringToObject(raiz, "type", "ACK");
+	if(requestId != nullptr && requestId[0] != '\0'){
+		cJSON_AddStringToObject(raiz, "request_id", requestId);
+	}
+	cJSON_AddStringToObject(raiz, "command", comando != nullptr ? comando : "");
+	cJSON_AddStringToObject(raiz, "result", resultado != nullptr ? resultado : "");
+	cJSON_AddBoolToObject(raiz, "reboot", reboot);
+	if(pwm != nullptr){
+		cJSON* objetivos = cJSON_AddArrayToObject(raiz, "pwm_objetivo");
+		cJSON_AddItemToArray(objetivos, cJSON_CreateNumber(pwm[0]));
+		cJSON_AddItemToArray(objetivos, cJSON_CreateNumber(pwm[1]));
+	}
+	enviar(raiz, fd);
+}
+
+void ServidorWeb::enviarError(int fd, const char* requestId, const char* comando, const char* codigo, const char* campo, const char* mensaje){
+	cJSON* raiz = cJSON_CreateObject();
+	if(raiz == nullptr){
+		return;
+	}
+	cJSON_AddStringToObject(raiz, "type", "ERROR");
+	if(requestId != nullptr && requestId[0] != '\0'){
+		cJSON_AddStringToObject(raiz, "request_id", requestId);
+	}
+	cJSON_AddStringToObject(raiz, "command", comando != nullptr ? comando : "");
+	cJSON_AddStringToObject(raiz, "code", codigo != nullptr ? codigo : "");
+	if(campo != nullptr && campo[0] != '\0'){
+		cJSON_AddStringToObject(raiz, "field", campo);
+	}
+	cJSON_AddStringToObject(raiz, "message", mensaje != nullptr ? mensaje : "");
+	enviar(raiz, fd);
+}
+
+void ServidorWeb::procesarComando(const ComandoEntrante& cmd){
+	cJSON* raiz = cJSON_Parse(cmd.texto);
+	if(raiz == nullptr){
+		enviarError(cmd.fd, "", "", "JSON_INVALIDO", "", "no se pudo interpretar");
+		return;
+	}
+	char requestId[32];
+	leerRequestId(raiz, requestId, sizeof(requestId));
+	cJSON* tipo = cJSON_GetObjectItemCaseSensitive(raiz, "type");
+	if(!cJSON_IsString(tipo) || tipo->valuestring == nullptr){
+		enviarError(cmd.fd, requestId, "", "TIPO_INVALIDO", "type", "se esperaba texto");
+		cJSON_Delete(raiz);
+		return;
+	}
+	const char* comando = tipo->valuestring;
+	if(strcmp(comando, "ESTOP") == 0){
+		if(me != nullptr){
+			me->setEstop(true);
+		}
+		vTaskDelay(pdMS_TO_TICKS(15));
+		int16_t pwm[2] = {0, 0};
+		if(me != nullptr){
+			pwm[0] = me->getPwmObjetivo(0);
+			pwm[1] = me->getPwmObjetivo(1);
+		}
+		enviarAck(cmd.fd, requestId, comando, "ESTOP_ACTIVO", false, pwm);
+	}else if(strcmp(comando, "RESUME") == 0){
+		if(me != nullptr){
+			me->setEstop(false);
+		}
+		enviarAck(cmd.fd, requestId, comando, "RESUME_APLICADO", false);
+	}else if(strcmp(comando, "GET_CONFIG") == 0){
+		enviarConfig(cmd.fd, requestId);
+	}else if(strcmp(comando, "SET_CONFIG") == 0){
+		if(me != nullptr && !me->getEstop()){
+			enviarError(cmd.fd, requestId, comando, "ROBOT_ACTIVO", "", "activa STOP antes de guardar");
+			cJSON_Delete(raiz);
+			return;
+		}
+		cJSON* payload = cJSON_GetObjectItemCaseSensitive(raiz, "payload");
+		ConfiguracionSolicitud solicitud;
+		solicitud.fd = cmd.fd;
+		snprintf(solicitud.requestId, sizeof(solicitud.requestId), "%s", requestId);
+		ConfiguracionResultado resultado = configuracionValidar(payload, &solicitud);
+		if(!resultado.ok){
+			enviarError(cmd.fd, requestId, comando, resultado.codigo, resultado.campo, resultado.mensaje);
+		}else if(colaConfig == nullptr || xQueueSend(colaConfig, &solicitud, 0) != pdTRUE){
+			enviarError(cmd.fd, requestId, comando, "OCUPADO", "", "ya hay una configuracion pendiente");
+		}
+	}else{
+		enviarError(cmd.fd, requestId, comando, "COMANDO_DESCONOCIDO", "type", "orden no reconocida");
+	}
+	cJSON_Delete(raiz);
+}
+
+void ServidorWeb::tareaComandosFn(void* arg){
+	ServidorWeb* self = (ServidorWeb*)arg;
+	ComandoEntrante cmd;
+	while(true){
+		if(xQueueReceive(self->colaComandos, &cmd, portMAX_DELAY) == pdTRUE){
+			self->procesarComando(cmd);
+		}
+	}
+}
+
+void ServidorWeb::tareaConfigFn(void* arg){
+	ServidorWeb* self = (ServidorWeb*)arg;
+	ConfiguracionSolicitud solicitud;
+	while(true){
+		if(xQueueReceive(self->colaConfig, &solicitud, portMAX_DELAY) != pdTRUE){
+			continue;
+		}
+		if(configuracionGuardar(solicitud)){
+			self->enviarAck(solicitud.fd, solicitud.requestId, "SET_CONFIG", "OK", true);
+			vTaskDelay(pdMS_TO_TICKS(900));
+			esp_restart();
+		}else{
+			self->enviarError(solicitud.fd, solicitud.requestId, "SET_CONFIG", "NVS_FALLO", "", "no se pudo persistir");
+		}
+	}
+}
+
 void ServidorWeb::enviar(cJSON* raiz, int fd){
 	if(raiz == nullptr){
 		return;
@@ -121,12 +262,8 @@ esp_err_t ServidorWeb::manejadorWs(httpd_req_t* req){
 		return ESP_OK;
 	}
 
-	uint8_t buffer[WS_MAX];
 	httpd_ws_frame_t marco = {};
-	marco.type = HTTPD_WS_TYPE_TEXT;
-	marco.payload = buffer;
-	marco.len = sizeof(buffer);
-	esp_err_t err = httpd_ws_recv_frame(req, &marco, sizeof(buffer));
+	esp_err_t err = httpd_ws_recv_frame(req, &marco, 0);
 	if(err != ESP_OK){
 		self->quitarCliente(fd);
 		return err;
@@ -135,7 +272,28 @@ esp_err_t ServidorWeb::manejadorWs(httpd_req_t* req){
 		self->quitarCliente(fd);
 		return ESP_OK;
 	}
-	ESP_LOGD(TAG, "mensaje ws de %u bytes ignorado", (unsigned)marco.len);
+	if(marco.len == 0){
+		return ESP_OK;
+	}
+	if(marco.len > WS_MAX){
+		self->enviarError(fd, "", "", "TRAMA_GRANDE", "", "maximo 1024 bytes");
+		self->quitarCliente(fd);
+		return ESP_FAIL;
+	}
+
+	uint8_t buffer[WS_MAX];
+	marco.payload = buffer;
+	err = httpd_ws_recv_frame(req, &marco, marco.len);
+	if(err != ESP_OK){
+		self->quitarCliente(fd);
+		return err;
+	}
+	if(marco.type != HTTPD_WS_TYPE_TEXT){
+		return ESP_OK;
+	}
+	if(!self->encolarComando(fd, buffer, marco.len)){
+		self->enviarError(fd, "", "", "COLA_LLENA", "", "demasiadas ordenes pendientes");
+	}
 	return ESP_OK;
 }
 
@@ -153,6 +311,15 @@ void ServidorWeb::begin(){
 		return;
 	}
 	muxEnvio = xSemaphoreCreateMutex();
+
+	colaComandos = xQueueCreateStatic(WEB_COLA_COMANDOS, sizeof(ComandoEntrante), storageColaComandos, &tcbColaComandos);
+	colaConfig = xQueueCreateStatic(WEB_COLA_CONFIG, sizeof(ConfiguracionSolicitud), storageColaConfig, &tcbColaConfig);
+	if(colaComandos == nullptr || colaConfig == nullptr){
+		ESP_LOGE(TAG, "no se pudieron crear las colas de comandos");
+	}else{
+		tareaComandos = xTaskCreateStaticPinnedToCore(ServidorWeb::tareaComandosFn, "comandosWeb", sizeof(stackComandos), this, 3, stackComandos, &tcbTareaComandos, 0);
+		tareaConfig = xTaskCreateStaticPinnedToCore(ServidorWeb::tareaConfigFn, "configWeb", sizeof(stackConfig), this, 1, stackConfig, &tcbTareaConfig, 0);
+	}
 
 	httpd_uri_t raiz = {};
 	raiz.uri = "/";
@@ -193,7 +360,7 @@ void ServidorWeb::enviarHello(int fd){
 	cJSON_AddNumberToObject(raiz, "protocol", 1);
 	cJSON_AddNumberToObject(raiz, "mode", modo);
 	cJSON_AddNumberToObject(raiz, "fsm_state", me ? me->getEstado() : 0);
-	cJSON_AddBoolToObject(raiz, "estop", false);
+	cJSON_AddBoolToObject(raiz, "estop", me ? me->getEstop() : false);
 
 	cJSON* grab = cJSON_AddObjectToObject(raiz, "recording");
 	cJSON_AddBoolToObject(grab, "active", reg ? reg->getActivo() : false);
@@ -216,40 +383,16 @@ void ServidorWeb::enviarHello(int fd){
 	enviar(raiz, fd);
 }
 
-void ServidorWeb::enviarConfig(int fd){
+void ServidorWeb::enviarConfig(int fd, const char* requestId){
 	cJSON* raiz = cJSON_CreateObject();
 	if(raiz == nullptr){
 		return;
 	}
 	cJSON_AddStringToObject(raiz, "type", "CONFIG_SNAPSHOT");
-
-	cJSON* tiempos = cJSON_AddObjectToObject(raiz, "tiempos");
-	cJSON_AddNumberToObject(tiempos, "corto_ms", tiempo2);
-	cJSON_AddNumberToObject(tiempos, "largo_ms", tiempo3);
-	cJSON_AddNumberToObject(tiempos, "recta_ms", tiempo4);
-	cJSON_AddNumberToObject(tiempos, "giro_ms", tiempo5);
-
-	cJSON* sensores = cJSON_AddObjectToObject(raiz, "sensores");
-	cJSON_AddNumberToObject(sensores, "maxd_mm", maxd);
-	cJSON_AddNumberToObject(sensores, "limCol", limCol);
-	cJSON* dirs = cJSON_AddArrayToObject(sensores, "dir");
-	for(int i = 0; i < 6; i++){
-		cJSON_AddItemToArray(dirs, cJSON_CreateNumber(dir[i]));
+	if(requestId != nullptr && requestId[0] != '\0'){
+		cJSON_AddStringToObject(raiz, "request_id", requestId);
 	}
-
-	cJSON* motores = cJSON_AddObjectToObject(raiz, "motores");
-	cJSON* v1 = cJSON_AddArrayToObject(motores, "vels_1");
-	cJSON* v2 = cJSON_AddArrayToObject(motores, "vels_2");
-	for(int i = 0; i < ESTADOS; i++){
-		cJSON_AddItemToArray(v1, cJSON_CreateNumber(vels_1[i]));
-		cJSON_AddItemToArray(v2, cJSON_CreateNumber(vels_2[i]));
-	}
-
-	Nvs sys("sistema");
-	cJSON* sistema = cJSON_AddObjectToObject(raiz, "sistema");
-	cJSON_AddNumberToObject(sistema, "estrategia", me ? me->getEstrategia() : 0);
-	cJSON_AddNumberToObject(sistema, "modo", modo);
-	cJSON_AddNumberToObject(sistema, "monitor", sys.leer("monitor", 2));
+	configuracionPublicarSnapshot(raiz);
 
 	enviar(raiz, fd);
 }
@@ -273,7 +416,7 @@ void ServidorWeb::enviarTelemetria(int fd){
 	cJSON_AddNumberToObject(fsm, "strategy", d.estrategia);
 	cJSON_AddNumberToObject(fsm, "cycle_us", d.ciclo);
 	cJSON_AddBoolToObject(fsm, "started", (d.banderas & BANDERA_INICIO) != 0);
-	cJSON_AddBoolToObject(fsm, "estop", false);
+	cJSON_AddBoolToObject(fsm, "estop", (d.banderas & BANDERA_STOP) != 0);
 	cJSON_AddBoolToObject(fsm, "evasion", (d.banderas & BANDERA_EVASION) != 0);
 
 	cJSON* motores = cJSON_AddObjectToObject(raiz, "motors");

@@ -31,6 +31,9 @@ void Telemetria::recopilar(){
 	if(me->getEvasion()){
 		n.banderas |= BANDERA_EVASION;
 	}
+	if(me->getEstop()){
+		n.banderas |= BANDERA_STOP;
+	}
 	n.ciclo = me->getCicloUs();
 
 	n.pwm[0] = spi->getObj_1();
