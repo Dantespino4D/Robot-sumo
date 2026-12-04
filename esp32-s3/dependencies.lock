@@ -1,70 +1,4 @@
 dependencies:
-  espp/base_component:
-    component_hash: 798e4665b65e1fa38d545b7ded2598d0690a887d70d9cbb51e83649297731530
-    dependencies:
-    - name: espp/logger
-      registry_url: https://components.espressif.com
-      require: private
-      version: '>=1.0'
-    - name: idf
-      require: private
-      version: '>=5.0'
-    source:
-      registry_url: https://components.espressif.com
-      type: service
-    version: 1.5.0
-  espp/base_peripheral:
-    component_hash: cfbb1abbf7bafa48d59272cf3a9cd1bf6f7c08a21548e0f70c336c2c6517c73d
-    dependencies:
-    - name: espp/base_component
-      registry_url: https://components.espressif.com
-      require: private
-      version: '>=1.0'
-    - name: idf
-      require: private
-      version: '>=5.0'
-    source:
-      registry_url: https://components.espressif.com
-      type: service
-    version: 1.5.0
-  espp/format:
-    component_hash: 87a721a32d61ec804c65eb5af57015d84c0358f5b800ddcf51a17131a4699416
-    dependencies:
-    - name: idf
-      require: private
-      version: '>=5.0'
-    source:
-      registry_url: https://components.espressif.com
-      type: service
-    version: 1.5.0
-  espp/logger:
-    component_hash: 8256d049b249059c21453aa5671c4f9692e8c10db4cf53378b6b2f44e5e05c5e
-    dependencies:
-    - name: espp/format
-      registry_url: https://components.espressif.com
-      require: private
-      version: '>=1.0'
-    - name: idf
-      require: private
-      version: '>=5.0'
-    source:
-      registry_url: https://components.espressif.com
-      type: service
-    version: 1.5.0
-  espp/vl53l:
-    component_hash: a90afa93fd1b8beaf66f9c933ae126adbeed5690d94779073c387daf723e30ea
-    dependencies:
-    - name: espp/base_peripheral
-      registry_url: https://components.espressif.com
-      require: private
-      version: '>=1.0'
-    - name: idf
-      require: private
-      version: '>=5.0'
-    source:
-      registry_url: https://components.espressif.com/
-      type: service
-    version: 1.1.0
   espressif/cjson:
     component_hash: e788323270d90738662d66fffa910bfe1fba019bba087f01557e70c40485b469
     dependencies:
@@ -110,11 +44,10 @@ dependencies:
       type: service
     version: 1.23.4
 direct_dependencies:
-- espp/vl53l
 - espressif/cjson
 - espressif/mdns
 - espressif/mqtt
 - joltwallet/littlefs
-manifest_hash: 23e84e0b79292a403bbfedc660ac72f060bbf7df0ab3bc970ea4adf3f3f8c614
+manifest_hash: 1c9a347dc28bf918004cbcac69fe8d3d89c4d31132fc312a9641cf51be17c001
 target: esp32s3
 version: 3.0.0

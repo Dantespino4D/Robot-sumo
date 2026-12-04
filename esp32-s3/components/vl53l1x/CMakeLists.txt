@@ -1,0 +1,9 @@
+idf_component_register(
+    SRCS
+        "VL53L1X_ULP_api.c"
+        "vl53l1x_platform.c"
+    INCLUDE_DIRS
+        "."
+    REQUIRES
+        esp_driver_i2c
+)

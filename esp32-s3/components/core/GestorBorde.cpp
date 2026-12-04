@@ -2,6 +2,7 @@
 #include "MaquinaEstados.h"
 #include "pines.h"
 #include "driver/gpio.h"
+#include "isr_gpio.h"
 
 #define TAG "GestorBorde"
 
@@ -23,7 +24,7 @@ void GestorBorde::begin(MaquinaEstados* me) {
 		ESP_LOGE(TAG, "Error configuring GPIO: %d", err);
 	}
 
-	err = gpio_install_isr_service(ESP_INTR_FLAG_IRAM);
+	err = instalarServicioIsrGpio();
 	if (err != ESP_OK) {
 		ESP_LOGE(TAG, "Error installing ISR service: %d", err);
 	}

@@ -5,6 +5,7 @@
 #include "freertos/event_groups.h"
 #include "esp_event.h"
 #include "esp_bit_defs.h"
+#include "esp_timer.h"
 
 #define WIFI CONFIG_WIFI_SSID
 #define WIFI_PASS_CRED CONFIG_WIFI_PASSWORD
@@ -16,8 +17,11 @@ class Wifi{
 	private:
 		EventGroupHandle_t e;
 		int intentos;
+		esp_timer_handle_t reintento;
+		bool staConfigurado;
 		void wifi();
 		static void evento(void* arg, esp_event_base_t base, int32_t id, void* data);
+		static void reintentar(void* arg);
 		static void mdns();
 	public:
 		Wifi();

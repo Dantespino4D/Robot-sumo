@@ -3855,17 +3855,6 @@ CONFIG_WL_SECTOR_SIZE=4096
 # end of Wear Levelling
 
 #
-# ESPP Logger
-#
-# default:
-CONFIG_ESPP_LOGGER_LOG_LEVEL=4
-# default:
-CONFIG_ESPP_LOGGER_ENABLE_CURSOR_COMMANDS=y
-# default:
-# CONFIG_ESPP_LOGGER_MUTABLE_TAG is not set
-# end of ESPP Logger
-
-#
 # cJSON
 #
 # default:
