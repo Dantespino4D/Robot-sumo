@@ -16,11 +16,12 @@ class Telemetria{
 		SensorTof* sr;
 		Spi* spi;
 		Wifi* wf;
+		bool wifiActivo;
 		uint32_t seq = 0;
 
 		void recopilar();
 	public:
-		Telemetria(MaquinaEstados* e, SensorTof* s, Spi* sp, Wifi* w);
+		Telemetria(MaquinaEstados* e, SensorTof* s, Spi* sp, Wifi* w, bool _wifiActivo);
 		void actualizar();
 		Datos getDatos();
 		static uint16_t bateriaMv(uint16_t raw);

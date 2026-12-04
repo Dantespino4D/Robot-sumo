@@ -9,6 +9,8 @@ RegistroCombate::RegistroCombate():
 	escritos(0),
 	activo(false),
 	overflow(false),
+	finalizado(false),
+	resultado(0),
 	seq_anterior(0)
 {}
 
@@ -37,6 +39,8 @@ bool RegistroCombate::iniciar(){
 	}
 	escritos = 0;
 	overflow = false;
+	finalizado = false;
+	resultado = 0;
 	seq_anterior = 0;
 	activo = true;
 	return true;
@@ -49,6 +53,8 @@ void RegistroCombate::muestrear(const Datos& d){
 	if(escritos >= capacidad){
 		overflow = true;
 		activo = false;
+		finalizado = true;
+		resultado = 0;
 		return;
 	}
 	if(d.seq == seq_anterior){
@@ -59,13 +65,17 @@ void RegistroCombate::muestrear(const Datos& d){
 	escritos++;
 }
 
-void RegistroCombate::finalizar(){
+void RegistroCombate::finalizar(uint8_t resultado){
 	activo = false;
+	finalizado = true;
+	this->resultado = resultado;
 }
 
 void RegistroCombate::reset(){
 	escritos = 0;
 	overflow = false;
+	finalizado = false;
+	resultado = 0;
 	seq_anterior = 0;
 }
 
@@ -75,6 +85,14 @@ bool RegistroCombate::getActivo() const{
 
 bool RegistroCombate::getOverflow() const{
 	return overflow;
+}
+
+bool RegistroCombate::getFinalizado() const{
+	return finalizado;
+}
+
+uint8_t RegistroCombate::getResultado() const{
+	return resultado;
 }
 
 uint32_t RegistroCombate::getEscritos() const{

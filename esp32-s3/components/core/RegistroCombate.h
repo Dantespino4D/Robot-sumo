@@ -11,6 +11,8 @@ class RegistroCombate{
 		uint32_t escritos;
 		bool activo;
 		bool overflow;
+		bool finalizado;
+		uint8_t resultado;
 		uint32_t seq_anterior;
 
 	public:
@@ -20,11 +22,13 @@ class RegistroCombate{
 		bool reservar();
 		bool iniciar();
 		void muestrear(const Datos& d);
-		void finalizar();
+		void finalizar(uint8_t resultado = 0);
 		void reset();
 
 		bool getActivo() const;
 		bool getOverflow() const;
+		bool getFinalizado() const;
+		uint8_t getResultado() const;
 		uint32_t getEscritos() const;
 		uint32_t getCapacidad() const;
 		const Datos* getBuffer() const;

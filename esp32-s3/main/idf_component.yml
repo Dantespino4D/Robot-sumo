@@ -4,3 +4,4 @@ dependencies:
   espressif/mdns: "^1.2"
   espressif/mqtt: "*"
   espressif/cjson: "*"
+  joltwallet/littlefs: "^1.14"

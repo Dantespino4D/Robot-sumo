@@ -6,12 +6,13 @@
 #define BANDERA_EVASION (1u << 1)
 #define BANDERA_STOP (1u << 2)
 
-Telemetria::Telemetria(MaquinaEstados* e, SensorTof* s, Spi* sp, Wifi* w):
+Telemetria::Telemetria(MaquinaEstados* e, SensorTof* s, Spi* sp, Wifi* w, bool _wifiActivo):
 	d{},
 	me(e),
 	sr(s),
 	spi(sp),
-	wf(w)
+	wf(w),
+	wifiActivo(_wifiActivo)
 {}
 
 uint16_t Telemetria::bateriaMv(uint16_t raw){
@@ -59,7 +60,11 @@ void Telemetria::recopilar(){
 		}
 	}
 
-	wf->signalW(&n.wifi);
+	if(wifiActivo && wf != nullptr){
+		wf->signalW(&n.wifi);
+	}else{
+		n.wifi = 0;
+	}
 	n.tiempo = xTaskGetTickCount() * portTICK_PERIOD_MS;
 	n.heap = (uint32_t)esp_get_free_heap_size();
 	n.seq = ++seq;

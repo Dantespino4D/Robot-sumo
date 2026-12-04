@@ -11,6 +11,7 @@
 #include "SensorTof.h"
 #include "Telemetria.h"
 #include "RegistroCombate.h"
+#include "Almacenamiento.h"
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "rgb.h"
@@ -61,18 +62,24 @@ Telemetria* tm = nullptr;
 // objeto que registra las muestras del combate
 RegistroCombate* reg = nullptr;
 
+// objeto que persiste los combates en LittleFS
+Almacenamiento alm;
+
 //handle de la tarea del robot
 TaskHandle_t th_robot = NULL;
+TaskHandle_t th_almacenamiento = NULL;
 
 //buffer para el TCB
 StaticTask_t tcbRobot;
 StaticTask_t tcbMusica;
 StaticTask_t tcbTelemetria;
+StaticTask_t tcbAlmacenamiento;
 
 //stack de las tareas
 StackType_t stackRobot[4096];
 StackType_t stackMusica[1024];
 StackType_t stackTelemetria[10240];
+StackType_t stackAlmacenamiento[8192];
 
 
 
@@ -80,6 +87,7 @@ StackType_t stackTelemetria[10240];
 void robot(void *pvParameters);
 void musica(void *pvParameters);
 void telemetria(void *pvParameters);
+void almacenamiento(void *pvParameters);
 
 //prototipos de las funciones
 void begin();
@@ -192,21 +200,81 @@ void musica(void *pvParameters) {
 
 
 void telemetria(void *pvParameters){
-	bool aviso_overflow = false;
+	bool dump_pedido = false;
+	bool vic_est = false;
+	bool der_est = false;
+	uint8_t vic_cnt = 0;
+	uint8_t der_cnt = 0;
+
 	while(true){
 		//se manda la informacion actual para su procesamiento y analisis
 		tm->actualizar();
 		if(reg != nullptr && start){
-			if(!reg->getActivo() && !reg->getOverflow()){
+			if(!reg->getActivo() && !reg->getFinalizado()){
 				reg->iniciar();
 			}
 			reg->muestrear(tm->getDatos());
-			if(reg->getOverflow() && !aviso_overflow){
-				aviso_overflow = true;
-				ESP_LOGW(TAG, "registro lleno: %u muestras", (unsigned)reg->getEscritos());
+
+			bool vic = (gpio_get_level(VIC) == 0);
+			bool der = (gpio_get_level(DER) == 0);
+
+			if(vic != vic_est){
+				if(++vic_cnt >= 3){
+					vic_est = vic;
+					vic_cnt = 0;
+					if(vic && reg->getActivo()){
+						reg->finalizar(1);
+					}
+				}
+			}else{
+				vic_cnt = 0;
+			}
+
+			if(der != der_est){
+				if(++der_cnt >= 3){
+					der_est = der;
+					der_cnt = 0;
+					if(der && reg->getActivo()){
+						reg->finalizar(2);
+					}
+				}
+			}else{
+				der_cnt = 0;
+			}
+
+			if(reg->getFinalizado() && !dump_pedido){
+				dump_pedido = true;
+				if(reg->getOverflow()){
+					ESP_LOGW(TAG, "registro lleno: %u muestras", (unsigned)reg->getEscritos());
+				}
+				if(th_almacenamiento != NULL){
+					xTaskNotifyGive(th_almacenamiento);
+				}
 			}
 		}
 		vTaskDelay(pdMS_TO_TICKS(20));
+	}
+}
+
+
+// ALMACENAMIENTO
+
+
+void almacenamiento(void *pvParameters){
+	if(!alm.montar()){
+		ESP_LOGE(TAG, "almacenamiento no disponible");
+	}
+	while(true){
+		ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+		if(reg == nullptr){
+			continue;
+		}
+		const Datos* buf = reg->getBuffer();
+		uint32_t n = reg->getEscritos();
+		uint32_t uptime0 = (buf != nullptr && n > 0) ? buf[0].tiempo : 0;
+		if(!alm.guardarCombate(buf, n, uptime0, reg->getResultado())){
+			ESP_LOGE(TAG, "no se pudo guardar el combate");
+		}
 	}
 }
 
@@ -241,7 +309,7 @@ void begin() {
 
 	//se inicializan pines input pullup
 	gpio_config_t io_conf_input;
-	io_conf_input.pin_bit_mask = (1ULL << INI);
+	io_conf_input.pin_bit_mask = (1ULL << INI) | (1ULL << VIC) | (1ULL << DER);
 	io_conf_input.mode = GPIO_MODE_INPUT;
 	io_conf_input.pull_up_en = GPIO_PULLUP_ENABLE;
 	io_conf_input.pull_down_en = GPIO_PULLDOWN_DISABLE;
@@ -380,14 +448,16 @@ void comunicaciones() {
 		wi.espera();
  		mq.begin();
 
-		tm = new Telemetria(me, sr, &spi, &wi);
-
-		//tarea de telemetria
-		xTaskCreateStaticPinnedToCore(telemetria, "telemetria", sizeof(stackTelemetria), NULL, 1, stackTelemetria, &tcbTelemetria, 0);
 	}else{
 		ESP_LOGI(TAG, "monitor desactivado por modo combate");
 		esp_log_level_set("*", ESP_LOG_NONE);
 	}
+
+	tm = new Telemetria(me, sr, &spi, &wi, modo == 0);
+
+	th_almacenamiento = xTaskCreateStaticPinnedToCore(almacenamiento, "almacenamiento", sizeof(stackAlmacenamiento), NULL, 1, stackAlmacenamiento, &tcbAlmacenamiento, 0);
+	xTaskCreateStaticPinnedToCore(telemetria, "telemetria", sizeof(stackTelemetria), NULL, 1, stackTelemetria, &tcbTelemetria, 0);
+
 	spi.begin();
 	spi.enviarConfiguracion();
 }
