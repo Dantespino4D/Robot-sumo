@@ -698,6 +698,39 @@ input[type="range"]::-webkit-slider-thumb:hover {
   padding: 0 20px;
 }
 
+.header-status {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.ws-status {
+  font-family: monospace;
+  font-size: 0.8em;
+  font-weight: bold;
+  letter-spacing: 0.05em;
+  padding: 6px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border-color);
+  color: var(--warning);
+  background: rgba(0, 0, 0, 0.4);
+}
+
+.ws-status.activo {
+  color: var(--safe);
+  border-color: var(--safe);
+}
+
+.ws-status.espera {
+  color: var(--warning);
+  border-color: var(--warning);
+}
+
+.ws-status.perdido {
+  color: var(--danger);
+  border-color: var(--danger);
+}
+
 .battery-monitor {
   font-family: monospace;
   font-size: 1.2em;

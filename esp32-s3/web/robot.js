@@ -1,31 +1,45 @@
-const telemetryState = {
-	tof: { ai: 800, ac: 800, ad: 800, bi: 800, bc: 800, bd: 800 },
-	tcrt: { fl: false, fr: false, bl: false, br: false },
-	motors: { left: 0, right: 0, stallL: false, stallR: false },
-	fsm: { state: "IDLE", strategy: "Estrategia 2", cycleTime: 0 },
-	storage: { used: 153600, total: 1048576 }, // Mock 1MB partition
-	mqttConnected: false, // Estado de conexion a TIG (Orange Pi)
-	score: { wins: 0, losses: 0 }, // Marcador del torneo (Mejor de 3)
-	battery: 2800, // RAW ADC (e.g. 2800 = ~8.4V)
+const IDS_TOF = ['ai', 'ac', 'ad', 'bi', 'bc', 'bd'];
+const IDS_TCRT = ['fl', 'fr', 'bl', 'br'];
+const NOMBRES_ESTADO = [
+	'ATAQUE AI+AC+AD', 'ATAQUE AI+AC', 'ATAQUE AI+AD', 'ATAQUE AC+AD',
+	'ATAQUE AI', 'ATAQUE AC', 'ATAQUE AD',
+	'ATAQUE BI+BC+BD', 'ATAQUE BI+BC', 'ATAQUE BI+BD', 'ATAQUE BC+BD',
+	'ATAQUE BI', 'ATAQUE BC', 'ATAQUE BD',
+	'MEMORIA AI CORTA', 'MEMORIA AD CORTA', 'MEMORIA BI CORTA', 'MEMORIA BD CORTA',
+	'MEMORIA AI SUAVE', 'MEMORIA AD SUAVE', 'MEMORIA BI SUAVE', 'MEMORIA BD SUAVE',
+	'MEMORIA FRENTE', 'MEMORIA ATRAS',
+	'MEMORIA AI LARGA', 'MEMORIA AD LARGA', 'MEMORIA BI LARGA', 'MEMORIA BD LARGA',
+	'ESTRELLA', 'BUSQUEDA'
+];
 
-	// Diagnóstico Avanzado
-	evasion: 0,
-	inicio: 0,
-	wifi: -60,
-	heap: 150000,
-	tiempo: 0,
-	drv: { d1: 0, d2: 0, d3: 0, d4: 0 },
+const telemetryState = {
+	conectado: false,
+	ultimoPaquete: 0,
+	tof: { ai: null, ac: null, ad: null, bi: null, bc: null, bd: null },
+	tcrt: { fl: null, fr: null, bl: null, br: null },
+	motors: { left: null, right: null, stallL: null, stallR: null },
+	fsm: { state: null, strategy: null, cycleTime: null, started: false, estop: false },
+	storage: { used: null, total: null, matches: null },
+	mqttConnected: false,
+	battery: { raw: null, mv: null },
+	evasion: false,
+	inicio: false,
+	wifi: null,
+	heap: null,
+	tiempo: null,
+	drv: { d1: null, d2: null, d3: null, d4: null },
 	tofDiag: {
-		ai: { est: 0, sig: 50, amb: 10 },
-		ac: { est: 0, sig: 50, amb: 10 },
-		ad: { est: 0, sig: 50, amb: 10 },
-		bi: { est: 0, sig: 50, amb: 10 },
-		bc: { est: 0, sig: 50, amb: 10 },
-		bd: { est: 0, sig: 50, amb: 10 }
+		ai: { est: null, sig: null, amb: null },
+		ac: { est: null, sig: null, amb: null },
+		ad: { est: null, sig: null, amb: null },
+		bi: { est: null, sig: null, amb: null },
+		bc: { est: null, sig: null, amb: null },
+		bd: { est: null, sig: null, amb: null }
 	}
 };
 
-const mockNvsProfiles = {}; // Simulador de la memoria NVS del ESP32
+const dato = (valor, sufijo = '') => Number.isFinite(valor) ? `${valor}${sufijo}` : '--';
+const distanciaValida = valor => Number.isFinite(valor) && valor > 0 && valor < 8190;
 
 
 // ==========================================
@@ -34,21 +48,20 @@ const mockNvsProfiles = {}; // Simulador de la memoria NVS del ESP32
 function updateTelemetryUI() {
 	// 1. Sensores ToF
 	// bucle que actualiza los ToF
-	['ai', 'ac', 'ad', 'bi', 'bc', 'bd'].forEach(id => {
-		//obtiene la distancia del sensor ToF
+	IDS_TOF.forEach(id => {
 		const dist = telemetryState.tof[id];
-		//la aplica al html
-		document.getElementById(`dist-${id}`).textContent = dist;
+		const valida = distanciaValida(dist);
+		document.getElementById(`dist-${id}`).textContent = valida ? `${dist}` : '--';
 
-		//se calcula y aplica el porsentaje de ls barra de los tof
 		const bar = document.getElementById(`bar-${id}`);
-		const maxToF = 1200; // asumiendo 1200mm de rango máximo visual
-		let percent = (dist / maxToF) * 100;
+		const maxToF = 1200;
+		let percent = valida ? (dist / maxToF) * 100 : 0;
 		if (percent > 100) percent = 100;
 		bar.style.height = `${percent}%`;
 
-		// Cambiar color a rojo si está muy cerca (<200mm)
-		if (dist < 200) {
+		if (!valida) {
+			bar.style.backgroundColor = 'var(--border-color)';
+		} else if (dist < 200) {
 			bar.style.backgroundColor = 'var(--danger)';
 		} else {
 			bar.style.backgroundColor = 'var(--accent)';
@@ -57,13 +70,10 @@ function updateTelemetryUI() {
 
 	// 2. Sensores TCRT (Piso)
 	// bucle que actualiza los TCRT
-	['fl', 'fr', 'bl', 'br'].forEach(id => {
-		//obtiene el estado del sensor TCRT
+	IDS_TCRT.forEach(id => {
 		const el = document.getElementById(`tcrt-${id}`);
-
-		//establece la etiqueta de active o la quita
-		if (telemetryState.tcrt[id]) {
-			el.classList.add('active'); // detecta blanco
+		if (telemetryState.tcrt[id] === true) {
+			el.classList.add('active');
 		} else {
 			el.classList.remove('active');
 		}
@@ -78,13 +88,12 @@ function updateTelemetryUI() {
 		const valText = document.getElementById(`val-pwm-${side}`);
 		const stallAlert = document.getElementById(`stall-${side}`);
 
-		valText.textContent = pwm;
+		valText.textContent = dato(pwm);
 
-		// Calcula el porcentaje de la barra basado en el valor absoluto del PWM
-		let percent = (Math.abs(pwm) / 1023) * 50; // Max 50% of total bar height
+		let percent = Number.isFinite(pwm) ? (Math.abs(pwm) / 1023) * 50 : 0;
 		if (percent > 50) percent = 50;
 
-		if (pwm >= 0) {
+		if (Number.isFinite(pwm) && pwm >= 0) {
 			posBar.style.height = `${percent}%`;
 			negBar.style.height = '0%';
 		} else {
@@ -92,7 +101,7 @@ function updateTelemetryUI() {
 			negBar.style.height = `${percent}%`;
 		}
 
-		if (stall) {
+		if (stall === true) {
 			stallAlert.classList.add('active');
 			posBar.style.backgroundColor = 'var(--danger)';
 			negBar.style.backgroundColor = 'var(--danger)';
@@ -110,32 +119,38 @@ function updateTelemetryUI() {
 	// actualiza el estado de la FSM
 	const stateEl = document.getElementById('fsm-state');
 	if (stateEl) {
-		stateEl.textContent = telemetryState.fsm.state;
-		stateEl.title = telemetryState.fsm.state; // Permite ver el texto completo al poner el ratón encima
+		const nombre = NOMBRES_ESTADO[telemetryState.fsm.state];
+		stateEl.textContent = nombre || '--';
+		stateEl.title = nombre || 'Sin dato';
 	}
 
-	// actualiza la estrategia de la FSM
 	const strategyEl = document.getElementById('fsm-strategy');
 	if (strategyEl) {
-		strategyEl.textContent = telemetryState.fsm.strategy;
-		strategyEl.title = telemetryState.fsm.strategy;
+		const estrategia = telemetryState.fsm.strategy === 0 ? 'Estrategia 1'
+			: telemetryState.fsm.strategy === 1 ? 'Estrategia 2' : '--';
+		strategyEl.textContent = estrategia;
+		strategyEl.title = estrategia;
 	}
 
-	// actualiza el tiempo de ciclo de la FSM
 	const cycleEl = document.getElementById('fsm-cycletime');
 	if (cycleEl) {
-		cycleEl.textContent = telemetryState.fsm.cycleTime + ' ms';
+		cycleEl.textContent = dato(telemetryState.fsm.cycleTime, ' µs');
 	}
 
 	// 5. Almacenamiento LittleFS
 	const storageText = document.getElementById('storage-text');
 	const storageFill = document.getElementById('storage-fill');
 	if (storageText && storageFill) {
-		const usedKb = (telemetryState.storage.used / 1024).toFixed(1);
-		const totalKb = (telemetryState.storage.total / 1024).toFixed(1);
-		storageText.textContent = `${usedKb} KB / ${totalKb} KB`;
+		const hayDatos = Number.isFinite(telemetryState.storage.used) && Number.isFinite(telemetryState.storage.total) && telemetryState.storage.total > 0;
+		if (hayDatos) {
+			const usedKb = (telemetryState.storage.used / 1024).toFixed(1);
+			const totalKb = (telemetryState.storage.total / 1024).toFixed(1);
+			storageText.textContent = `${usedKb} KB / ${totalKb} KB`;
+		} else {
+			storageText.textContent = '-- KB / -- KB';
+		}
 
-		let percent = (telemetryState.storage.used / telemetryState.storage.total) * 100;
+		let percent = hayDatos ? (telemetryState.storage.used / telemetryState.storage.total) * 100 : 0;
 		if (percent > 100) percent = 100;
 
 		storageFill.style.width = `${percent}%`;
@@ -149,22 +164,13 @@ function updateTelemetryUI() {
 
 	// 6. Conexión MQTT a TIG
 	const mqttLed = document.getElementById('mqtt-led');
-	const btnTig = document.getElementById('btn-sync-tig');
 	if (mqttLed) {
 		if (telemetryState.mqttConnected) {
 			mqttLed.classList.add('connected');
-			mqttLed.title = "MQTT Conectado a Orange Pi";
-			if (btnTig && !btnTig.classList.contains('loading')) {
-				btnTig.disabled = false;
-				btnTig.textContent = "Sincronizar y Vaciar LittleFS";
-			}
+			mqttLed.title = "MQTT conectado";
 		} else {
 			mqttLed.classList.remove('connected');
-			mqttLed.title = "MQTT Desconectado";
-			if (btnTig && !btnTig.classList.contains('loading')) {
-				btnTig.disabled = true;
-				btnTig.textContent = "Sin conexión al servidor TIG";
-			}
+			mqttLed.title = "MQTT desconectado";
 		}
 	}
 
@@ -174,31 +180,26 @@ function updateTelemetryUI() {
 	const matchStatus = document.getElementById('match-status');
 
 	if (scoreWins && scoreLosses && matchStatus) {
-		scoreWins.textContent = telemetryState.score.wins;
-		scoreLosses.textContent = telemetryState.score.losses;
-
-		if (telemetryState.score.wins >= 2) {
-			matchStatus.textContent = "¡VICTORIA DEL MATCH! 🏆";
-			matchStatus.className = "match-status victory";
-		} else if (telemetryState.score.losses >= 2) {
-			matchStatus.textContent = "DERROTA DEL MATCH 💀";
-			matchStatus.className = "match-status defeat";
-		} else {
-			matchStatus.textContent = "Combate en curso (Mejor de 3)";
-			matchStatus.className = "match-status";
-		}
+		scoreWins.textContent = '--';
+		scoreLosses.textContent = '--';
+		matchStatus.textContent = "Marcador no disponible";
+		matchStatus.className = "match-status";
 	}
 
 	// 8. Batería (Conversión ADC a Voltaje en JS)
 	const batEl = document.getElementById('battery-monitor');
 	if (batEl) {
-		// Asumiendo ADC de 12 bits (0-4095) y un divisor de tensión donde 4095 = 12.6V max (por ejemplo)
-		// Ajusta la constante '333.3' según tu divisor resistivo real
-		const volt = (telemetryState.battery / 333.3).toFixed(2);
-		batEl.textContent = `🔋 ${volt} V`;
-		if (volt <= 7.2) {
-			batEl.classList.add('critical');
+		const mv = telemetryState.battery.mv;
+		if (Number.isFinite(mv) && mv > 0) {
+			const volt = (mv / 1000).toFixed(2);
+			batEl.textContent = `🔋 ${volt} V`;
+			if (volt <= 7.2) {
+				batEl.classList.add('critical');
+			} else {
+				batEl.classList.remove('critical');
+			}
 		} else {
+			batEl.textContent = '🔋 -- V';
 			batEl.classList.remove('critical');
 		}
 	}
@@ -217,111 +218,118 @@ function updateTelemetryUI() {
 
 	setEl('diag-evasion', telemetryState.evasion ? "ACTIVO" : "INACTIVO", telemetryState.evasion ? "danger" : "safe");
 	setEl('diag-inicio', telemetryState.inicio ? "GO" : "ESPERA", telemetryState.inicio ? "safe" : "warning");
-	setEl('diag-wifi', `${telemetryState.wifi} dBm`);
-	setEl('diag-heap', `${(telemetryState.heap / 1024).toFixed(1)} KB`, telemetryState.heap < 20000 ? "danger" : "safe");
+	setEl('diag-wifi', Number.isFinite(telemetryState.wifi) && telemetryState.wifi < 0 ? `${telemetryState.wifi} dBm` : '--');
+	setEl('diag-heap', Number.isFinite(telemetryState.heap) ? `${(telemetryState.heap / 1024).toFixed(1)} KB` : '--', Number.isFinite(telemetryState.heap) && telemetryState.heap < 20000 ? "danger" : "safe");
 
-	// Convert uptime ms to HH:MM:SS
-	const totalSec = Math.floor(telemetryState.tiempo / 1000);
-	const h = String(Math.floor(totalSec / 3600)).padStart(2, '0');
-	const m = String(Math.floor((totalSec % 3600) / 60)).padStart(2, '0');
-	const s = String(totalSec % 60).padStart(2, '0');
-	setEl('diag-tiempo', `${h}:${m}:${s}`);
+	const totalSec = Number.isFinite(telemetryState.tiempo) ? Math.floor(telemetryState.tiempo / 1000) : null;
+	if (totalSec === null) {
+		setEl('diag-tiempo', '--');
+	} else {
+		const h = String(Math.floor(totalSec / 3600)).padStart(2, '0');
+		const m = String(Math.floor((totalSec % 3600) / 60)).padStart(2, '0');
+		const s = String(totalSec % 60).padStart(2, '0');
+		setEl('diag-tiempo', `${h}:${m}:${s}`);
+	}
 
-	// DRV (IPROPI)
-	setEl('diag-drv1', telemetryState.drv.d1);
-	setEl('diag-drv2', telemetryState.drv.d2);
-	setEl('diag-drv3', telemetryState.drv.d3);
-	setEl('diag-drv4', telemetryState.drv.d4);
+	setEl('diag-drv1', dato(telemetryState.drv.d1));
+	setEl('diag-drv2', dato(telemetryState.drv.d2));
+	setEl('diag-drv3', dato(telemetryState.drv.d3));
+	setEl('diag-drv4', dato(telemetryState.drv.d4));
 
-	// ToFs (Est, Sig, Amb)
-	['ai', 'ac', 'ad', 'bi', 'bc', 'bd'].forEach(id => {
+	IDS_TOF.forEach(id => {
 		const t = telemetryState.tofDiag[id];
-		setEl(`tof-est-${id}`, t.est, t.est !== 0 ? "danger" : "safe");
-		setEl(`tof-sig-${id}`, t.sig);
-		setEl(`tof-amb-${id}`, t.amb);
+		setEl(`tof-est-${id}`, dato(t.est), t.est !== null && t.est !== 0 ? "danger" : "safe");
+		setEl(`tof-sig-${id}`, dato(t.sig));
+		setEl(`tof-amb-${id}`, dato(t.amb));
 	});
 }
 
-// ==========================================
-// MOCK SIMULATOR
-// ==========================================
-let simInterval;
-function startMockSimulator() {
-	const maxToF = 1200;
+function actualizarConexion() {
+	const el = document.getElementById('ws-status');
+	if (!el) return;
+	const vivo = telemetryState.conectado && (Date.now() - telemetryState.ultimoPaquete < 1500);
+	if (vivo) {
+		el.textContent = 'EN VIVO';
+		el.className = 'ws-status activo';
+	} else if (telemetryState.conectado) {
+		el.textContent = 'SIN DATOS';
+		el.className = 'ws-status espera';
+	} else {
+		el.textContent = 'RECONECTANDO';
+		el.className = 'ws-status perdido';
+	}
+}
 
-	simInterval = setInterval(() => {
-		telemetryState.motors.left = Math.floor(Math.random() * 2047) - 1023;
-		telemetryState.motors.right = Math.floor(Math.random() * 2047) - 1023;
-		telemetryState.motors.stallL = Math.random() > 0.95;
-		telemetryState.motors.stallR = Math.random() > 0.95;
+setInterval(actualizarConexion, 500);
 
-		['ai', 'ac', 'ad', 'bi', 'bc', 'bd'].forEach(id => {
-			telemetryState.tof[id] = Math.floor(Math.random() * maxToF);
-		});
+const numero = valor => Number.isFinite(valor) ? valor : null;
 
-		['fl', 'fr', 'bl', 'br'].forEach(id => {
-			telemetryState.tcrt[id] = Math.random() > 0.9;
-		});
+function aplicarHello(d) {
+	if (d.storage) {
+		telemetryState.storage.used = numero(d.storage.used_bytes);
+		telemetryState.storage.total = numero(d.storage.total_bytes);
+		telemetryState.storage.matches = numero(d.storage.matches);
+	}
+	if (d.mqtt) {
+		telemetryState.mqttConnected = d.mqtt.connected === true;
+	}
+	updateTelemetryUI();
+}
 
-		const states = ["BUSQUEDA_ESTRELLA", "ATAQUE_PRONUNCIADO", "EVASION", "IDLE"];
-		telemetryState.fsm.state = states[Math.floor(Math.random() * states.length)];
-		telemetryState.fsm.cycleTime = Math.floor(Math.random() * 10) + 5;
+function aplicarTelemetria(d) {
+	const tofDist = Array.isArray(d.tof?.distance_mm) ? d.tof.distance_mm : [];
+	const tofEst = Array.isArray(d.tof?.status) ? d.tof.status : [];
+	const tofSig = Array.isArray(d.tof?.signal_raw) ? d.tof.signal_raw : [];
+	const tofAmb = Array.isArray(d.tof?.ambient_raw) ? d.tof.ambient_raw : [];
 
-		const strategySelect = document.getElementById('estrategia');
-		if (strategySelect) {
-			telemetryState.fsm.strategy = strategySelect.options[strategySelect.selectedIndex].text;
-		}
+	IDS_TOF.forEach((id, i) => {
+		telemetryState.tof[id] = numero(tofDist[i]);
+		telemetryState.tofDiag[id].est = numero(tofEst[i]);
+		telemetryState.tofDiag[id].sig = numero(tofSig[i]);
+		telemetryState.tofDiag[id].amb = numero(tofAmb[i]);
+	});
 
-		telemetryState.storage.used += 1024;
-		if (telemetryState.storage.used > telemetryState.storage.total) {
-			telemetryState.storage.used = telemetryState.storage.total;
-		}
+	const blanco = Array.isArray(d.tcrt?.line_white) ? d.tcrt.line_white : [];
+	IDS_TCRT.forEach((id, i) => {
+		telemetryState.tcrt[id] = typeof blanco[i] === 'boolean' ? blanco[i] : null;
+	});
 
-		if (Math.random() > 0.98) {
-			telemetryState.mqttConnected = !telemetryState.mqttConnected;
-		}
+	telemetryState.motors.left = numero(d.motors?.target_left);
+	telemetryState.motors.right = numero(d.motors?.target_right);
+	telemetryState.motors.stallL = typeof d.motors?.stall_left === 'boolean' ? d.motors.stall_left : null;
+	telemetryState.motors.stallR = typeof d.motors?.stall_right === 'boolean' ? d.motors.stall_right : null;
 
-		if (!telemetryState.matchTimer) telemetryState.matchTimer = 0;
-		telemetryState.matchTimer++;
+	telemetryState.fsm.state = numero(d.fsm?.state);
+	telemetryState.fsm.strategy = numero(d.fsm?.strategy);
+	telemetryState.fsm.cycleTime = numero(d.fsm?.cycle_us);
+	telemetryState.fsm.estop = d.fsm?.estop === true;
+	telemetryState.evasion = d.fsm?.evasion === true;
+	telemetryState.inicio = d.fsm?.started === true;
 
-		if (telemetryState.matchTimer > 50) {
-			telemetryState.matchTimer = 0;
-			if (telemetryState.score.wins < 2 && telemetryState.score.losses < 2) {
-				if (Math.random() > 0.5) telemetryState.score.wins++;
-				else telemetryState.score.losses++;
-			} else {
-				telemetryState.score.wins = 0;
-				telemetryState.score.losses = 0;
-			}
-		}
+	const drv = Array.isArray(d.drv_raw) ? d.drv_raw : [];
+	telemetryState.drv.d1 = numero(drv[0]);
+	telemetryState.drv.d2 = numero(drv[1]);
+	telemetryState.drv.d3 = numero(drv[2]);
+	telemetryState.drv.d4 = numero(drv[3]);
 
-		// Drenaje de batería simulado (ADC)
-		telemetryState.battery -= 1;
-		if (telemetryState.battery < 2300) telemetryState.battery = 2800; // ~6.9V a 8.4V
+	telemetryState.battery.raw = numero(d.battery?.raw);
+	telemetryState.battery.mv = numero(d.battery?.mv);
+	telemetryState.wifi = numero(d.system?.rssi_dbm);
+	telemetryState.heap = numero(d.system?.heap_bytes);
+	telemetryState.tiempo = numero(d.system?.uptime_ms);
 
-		// Mock Diagnósticos
-		telemetryState.evasion = Math.random() > 0.95 ? 1 : 0;
-		telemetryState.inicio = Math.random() > 0.5 ? 1 : 0;
-		telemetryState.wifi = -50 - Math.floor(Math.random() * 30);
-		telemetryState.heap = 150000 + Math.floor(Math.random() * 5000) - 2500;
-		telemetryState.tiempo += 100;
-		telemetryState.drv.d1 = Math.floor(Math.random() * 500);
-		telemetryState.drv.d2 = Math.floor(Math.random() * 500);
-		telemetryState.drv.d3 = Math.floor(Math.random() * 500);
-		telemetryState.drv.d4 = Math.floor(Math.random() * 500);
+	if (d.recording) {
+		telemetryState.storage.recording = d.recording.active === true;
+		telemetryState.storage.samples = numero(d.recording.samples);
+		telemetryState.storage.overflow = d.recording.overflow === true;
+	}
 
-		['ai', 'ac', 'ad', 'bi', 'bc', 'bd'].forEach(id => {
-			telemetryState.tofDiag[id].est = Math.random() > 0.95 ? 4 : 0; // 4 = error común
-			telemetryState.tofDiag[id].sig = 50 + Math.floor(Math.random() * 200);
-			telemetryState.tofDiag[id].amb = Math.floor(Math.random() * 50);
-		});
-
-		updateTelemetryUI();
-	}, 100);
+	telemetryState.ultimoPaquete = Date.now();
+	updateTelemetryUI();
 }
 
 // ==========================================
-// WEBSOCKET (PREPARADO PARA FUTURO ESP32)
+// WEBSOCKET
 // ==========================================
 let ws = null;
 function initWebSocket() {
@@ -329,21 +337,25 @@ function initWebSocket() {
 	ws = new WebSocket(gateway);
 
 	ws.onopen = () => {
-		console.log('WebSocket conectado');
-		if (simInterval) {
-			clearInterval(simInterval);
-			simInterval = null;
-		}
+		telemetryState.conectado = true;
+		telemetryState.ultimoPaquete = Date.now();
+		actualizarConexion();
 	};
 
 	ws.onclose = () => {
+		telemetryState.conectado = false;
+		actualizarConexion();
 		setTimeout(initWebSocket, 2000);
 	};
 
 	ws.onmessage = (event) => {
 		try {
 			const data = JSON.parse(event.data);
-			updateTelemetryUI();
+			if (data.type === 'TELEMETRY') {
+				aplicarTelemetria(data);
+			} else if (data.type === 'HELLO') {
+				aplicarHello(data);
+			}
 		} catch (e) {
 			console.error('Error parseando JSON:', e);
 		}
@@ -379,15 +391,15 @@ function setupFormUX() {
 			const configObj = Object.fromEntries(formData.entries());
 			configObj.reboot = true;
 
-			const esCombate = configObj.modo === "1";
-			const modoTexto = esCombate ? "Combate" : "Prueba";
+			const modoTexto = configObj.modo === "1" ? "combate" : "prueba";
 
 			if (ws && ws.readyState === WebSocket.OPEN) {
 				ws.send(JSON.stringify({ type: "SET_CONFIG", payload: configObj }));
 			}
 
-			toast.textContent = esCombate ? `⚙️ Modo ${modoTexto} Activado. Reiniciando Robot...` : `🛠️ Modo ${modoTexto} Activado. Reiniciando Robot...`;
-			toast.style.backgroundColor = esCombate ? "var(--warning)" : "var(--safe)";
+			toast.textContent = `Solicitud de configuración enviada (modo ${modoTexto}).`;
+			toast.style.backgroundColor = "var(--accent)";
+			toast.style.color = "#fff";
 			toast.classList.remove('hidden');
 			setTimeout(() => { toast.classList.add('hidden'); }, 4000);
 		});
@@ -397,22 +409,11 @@ function setupFormUX() {
 	const btnTig = document.getElementById('btn-sync-tig');
 	if (btnTig) {
 		btnTig.addEventListener('click', () => {
-			btnTig.disabled = true;
-			btnTig.classList.add('loading');
-			btnTig.textContent = "⏳ Sincronizando MQTT...";
-			setTimeout(() => {
-				btnTig.classList.remove('loading');
-				btnTig.textContent = "✅ Volcado Exitoso";
-				btnTig.style.backgroundColor = "var(--safe)";
-				btnTig.style.color = "#000";
-				telemetryState.storage.used = 0;
-				setTimeout(() => {
-					btnTig.disabled = false;
-					btnTig.textContent = "Sincronizar y Vaciar LittleFS";
-					btnTig.style.backgroundColor = "transparent";
-					btnTig.style.color = "var(--accent)";
-				}, 3000);
-			}, 2500);
+			toast.textContent = "La sincronización MQTT estará disponible en el hito H8.";
+			toast.style.backgroundColor = "var(--warning)";
+			toast.style.color = "#000";
+			toast.classList.remove('hidden');
+			setTimeout(() => { toast.classList.add('hidden'); }, 4000);
 		});
 	}
 
@@ -423,7 +424,7 @@ function setupFormUX() {
 			if (ws && ws.readyState === WebSocket.OPEN) {
 				ws.send(JSON.stringify({ type: "ESTOP" }));
 			}
-			toast.textContent = "🛑 EMERGENCIA ACTIVADA: MOTORES APAGADOS";
+			toast.textContent = "ESTOP enviado al robot.";
 			toast.style.backgroundColor = "var(--danger)";
 			toast.style.color = "#fff";
 			toast.classList.remove('hidden');
@@ -463,38 +464,12 @@ function setupFormUX() {
 			const reader = new FileReader();
 			reader.onload = (e) => {
 				try {
-					const configObj = JSON.parse(e.target.result);
-
-					// En lugar de aplicarlo, pedimos un nombre para guardarlo en la NVS
-					const profileName = prompt("Ingresa un nombre para guardar este perfil en la memoria del robot (ej. AntiCuna):", file.name.replace('.json', ''));
-
-					if (profileName) {
-						// Guardar en simulador NVS
-						mockNvsProfiles[profileName] = configObj;
-
-						// Simular orden al ESP32
-						if (ws && ws.readyState === WebSocket.OPEN) {
-							ws.send(JSON.stringify({ type: "SAVE_PROFILE_NVS", name: profileName, payload: configObj }));
-						}
-
-						// Actualizar la lista desplegable
-						if (nvsSelect) {
-							// Si estaba vacío quitamos la opción por defecto
-							if (nvsSelect.options[0].value === "") {
-								nvsSelect.innerHTML = "";
-							}
-							const opt = document.createElement('option');
-							opt.value = profileName;
-							opt.textContent = profileName;
-							nvsSelect.appendChild(opt);
-							nvsSelect.value = profileName;
-						}
-
-						toast.textContent = `💾 Perfil '${profileName}' guardado en la memoria NVS del robot.`;
-						toast.style.backgroundColor = "var(--safe)";
-						toast.classList.remove('hidden');
-						setTimeout(() => { toast.classList.add('hidden'); }, 4000);
-					}
+					JSON.parse(e.target.result);
+					toast.textContent = "Importación y perfiles NVS disponibles en el hito H7.";
+					toast.style.backgroundColor = "var(--warning)";
+					toast.style.color = "#000";
+					toast.classList.remove('hidden');
+					setTimeout(() => { toast.classList.add('hidden'); }, 4000);
 				} catch (err) {
 					console.error("Error parseando JSON", err);
 					alert("Archivo JSON inválido");
@@ -509,28 +484,9 @@ function setupFormUX() {
 	const btnLoadNvs = document.getElementById('btn-load-nvs');
 	if (btnLoadNvs && nvsSelect) {
 		btnLoadNvs.addEventListener('click', () => {
-			const profileName = nvsSelect.value;
-			if (!profileName || !mockNvsProfiles[profileName]) {
-				alert("Selecciona un perfil válido de la lista.");
-				return;
-			}
-
-			const configObj = mockNvsProfiles[profileName];
-			for (const key in configObj) {
-				const el = form.elements[key];
-				if (el) {
-					el.value = configObj[key];
-					// Sincronizar sliders visuales
-					if (el.type === 'number') {
-						const rangeEl = document.getElementById('range_' + key);
-						if (rangeEl) rangeEl.value = configObj[key];
-					}
-				}
-			}
-
-			toast.textContent = `📂 Perfil '${profileName}' cargado al panel. ¡Revisa y aplica!`;
-			toast.style.backgroundColor = "var(--accent)";
-			toast.style.color = "#fff";
+			toast.textContent = "La carga de perfiles NVS estará disponible en el hito H7.";
+			toast.style.backgroundColor = "var(--warning)";
+			toast.style.color = "#000";
 			toast.classList.remove('hidden');
 			setTimeout(() => { toast.classList.add('hidden'); }, 4000);
 		});
@@ -538,6 +494,6 @@ function setupFormUX() {
 }
 
 document.addEventListener('DOMContentLoaded', () => {
-	startMockSimulator();
 	setupFormUX();
+	initWebSocket();
 });
