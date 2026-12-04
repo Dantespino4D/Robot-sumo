@@ -265,17 +265,22 @@ void SensorTof::tareaTof(void* pvParameters){
 				//se recolectan los datos
 				sensor->listo[i] = 0;
 				TofData res = sensor->dist(sensor->dir[i]);
+				bool valido = res.estado == 0 && res.distancia < sensor->maxd;
+
+				portENTER_CRITICAL(&sensor->mux);
 				sensor->data[i] = res;
+				if(!valido){
+					sensor->data[i].distancia = 8190;
+				}
+				portEXIT_CRITICAL(&sensor->mux);
 
 				//validaciones y eventos
-				if(res.estado == 0 && res.distancia < sensor->maxd){
+				if(valido){
 					//evento de deteccion
 					xEventGroupSetBits(eventos, TOF_BITS[i]);
 				}else{
 					//evento de no deteccion
 					xEventGroupClearBits(eventos, TOF_BITS[i]);
-					//valor de error o fuera de rango
-					sensor->data[i].distancia = 8190;
 				}
 			}
 		}
@@ -299,12 +304,11 @@ void SensorTof::nvsLeer(){
 	maxd = maxd * 10;
 }
 
-void SensorTof::getDistancias(uint16_t* buffer){
-    for(int i=0; i<NUM_TOF; i++){
-        buffer[i] = data[i].distancia;
-		buffer[i+6] = data[i].estado;
-		buffer[i+12] = data[i].señal;
-		buffer[i+18] = data[i].ambiente;
-    }
+void SensorTof::getDatos(TofData out[NUM_TOF]){
+	portENTER_CRITICAL(&mux);
+	for(int i=0; i<NUM_TOF; i++){
+		out[i] = data[i];
+	}
+	portEXIT_CRITICAL(&mux);
 }
 

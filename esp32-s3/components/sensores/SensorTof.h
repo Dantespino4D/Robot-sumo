@@ -82,6 +82,7 @@ class SensorTof{
 		int maxd;
 		//variables de las lecturas de los sensores
 		TofData data[NUM_TOF];
+		portMUX_TYPE mux = portMUX_INITIALIZER_UNLOCKED;
 		//buffer de lectura del DMA
 		uint8_t* rx;
 		//buffer de escritura del DMA
@@ -106,8 +107,7 @@ class SensorTof{
 		static void tareaTof(void* pvParameters);
 		//callback del DMA
 		static bool IRAM_ATTR dmaCallback(i2c_master_dev_handle_t dev, const i2c_master_event_data_t* event, void* arg);
-		//metodo que envia las medidas de cada sensor a la telemetria
-		void getDistancias(uint16_t* buffer);
+		void getDatos(TofData out[NUM_TOF]);
 };
 
 #endif // SENSORTOF_H

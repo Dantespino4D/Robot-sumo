@@ -90,5 +90,10 @@ class MaquinaEstados{
 
 		//metodo que entrega el estado actual
 		void datos(int* _modo, int* _estra, int* _ciclo, int* _ini);
+
+		int getEstado() const { return modo; }
+		int getEstrategia() const { return estrategia; }
+		int getCicloUs() const { return ciclo; }
+		int getInicio() const { return ini; }
 };
 #endif // !DEBUG

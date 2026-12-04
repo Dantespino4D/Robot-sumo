@@ -17,7 +17,7 @@
 
 Spi::Spi():
 	telemetria{},
-	orden{},
+	objetivos{},
 	ok{},
 	conf{},
 	stm32_handle(nullptr),
@@ -72,6 +72,8 @@ void Spi::armarOrden(int16_t obj_1, int16_t obj_2){
 	orden->banderas = 0;//quizas se elminara si se encuentra inutil
 	orden->cont = cont;
 	orden->final = crc8((uint8_t*)orden, sizeof(Esp_t) - 1);
+	objetivos[0] = obj_1;
+	objetivos[1] = obj_2;
 	enviarRecibir((uint8_t*)orden, rx, sizeof(Esp_t));
 	cont++;
 }
@@ -167,4 +169,16 @@ void Spi::recolectar(){
 
 Stm_t Spi::getTelemetria() const{
 	return telemetria;
+}
+
+int16_t Spi::getObj_1() const{
+	return objetivos[0];
+}
+
+int16_t Spi::getObj_2() const{
+	return objetivos[1];
+}
+
+uint8_t Spi::getFallos() const{
+	return fallos;
 }

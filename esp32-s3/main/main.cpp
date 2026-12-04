@@ -163,7 +163,7 @@ void robot(void *pvParameters) {
 
 		//se calcula y envia la duracion de un ciclo
 		uint64_t Tfin = esp_timer_get_time();
-		int ciclo = (int)((Tfin - Tini)/1000);
+		int ciclo = (int)(Tfin - Tini);
 		me->cicloR(ciclo, 1);
   	}
 }
@@ -190,7 +190,7 @@ void musica(void *pvParameters) {
 void telemetria(void *pvParameters){
 	while(true){
 		//se manda la informacion actual para su procesamiento y analisis
-		tm->enviar();
+		tm->actualizar();
 		vTaskDelay(pdMS_TO_TICKS(100));
 	}
 }
@@ -357,7 +357,7 @@ void comunicaciones() {
 		wi.espera();
  		mq.begin();
 
-		tm = new Telemetria(me, &mq, &wi);
+		tm = new Telemetria(me, sr, &spi, &wi);
 
 		//tarea de telemetria
 		xTaskCreateStaticPinnedToCore(telemetria, "telemetria", sizeof(stackTelemetria), NULL, 1, stackTelemetria, &tcbTelemetria, 0);

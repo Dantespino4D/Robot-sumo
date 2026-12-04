@@ -12,7 +12,7 @@ class Spi {
 		uint8_t* tx;
 		uint8_t* rx;
 		Stm_t telemetria;
-		Esp_t orden;
+		int16_t objetivos[2];
 		Ok_t ok;
 		Conf_t conf;
 
@@ -31,6 +31,9 @@ class Spi {
 		void procesarRespuesta();
 		void recolectar();
 		Stm_t getTelemetria() const;
+		int16_t getObj_1() const;
+		int16_t getObj_2() const;
+		uint8_t getFallos() const;
 };
 
 #endif // SPI_H

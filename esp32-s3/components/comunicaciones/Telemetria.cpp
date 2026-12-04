@@ -1,54 +1,81 @@
 #include "Telemetria.h"
-#include "DatosT.h"
-#include "Mqtt.h"
-#include "MaquinaEstados.h"
-#include "Wifi.h"
 #include "esp_system.h"
-#include "freertos/FreeRTOS.h"
-#include "freertos/task.h"
-#include <cstdio>
-#include <inttypes.h>
+#include <cstdint>
 
-#ifndef COMMIT
-#define COMMIT 0
-#endif
+#define BANDERA_INICIO (1u << 0)
+#define BANDERA_EVASION (1u << 1)
+#define BANDERA_STOP (1u << 2)
 
-// Constructor limpio, sin dependencias de hardware esclavo
-Telemetria::Telemetria(MaquinaEstados* e, Mqtt* q, Wifi* w):
+Telemetria::Telemetria(MaquinaEstados* e, SensorTof* s, Spi* sp, Wifi* w):
 	d{},
 	me(e),
-	mq(q),
+	sr(s),
+	spi(sp),
 	wf(w)
 {}
 
-void Telemetria::recopilar(){
-	me->datos(&d.estado, &d.estrategia, &d.ciclo, &d.inicio);
-	d.evasion = me->getEvasion() ? 1 : 0;
-
-	wf->signalW(&d.wifi);
-	d.tiempo = xTaskGetTickCount() * portTICK_PERIOD_MS;
-	d.heap = esp_get_free_heap_size();
+uint16_t Telemetria::bateriaMv(uint16_t raw){
+	return (uint16_t)(((uint32_t)raw * 3300u * 32u) / (4095u * 10u));
 }
 
-void Telemetria::enviar(){
-	recopilar();
+void Telemetria::recopilar(){
+	Datos n{};
 
-	char json[NJSON];
-
-	// JSON estricto. Cero ramas condicionales. Cero variables de prototipo o sensores inútiles.
-	int lon = snprintf(json, NJSON,
-		"{\"sistema\":{\"commit\":%d,\"tiempo\":%" PRIu32 ",\"heap\":%" PRIu32 ",\"bateria\":%u,\"wifi\":%d,\"evasion\":%d,\"ciclo\":%d},"
-		"\"estado\":{\"modo\":%d,\"estrategia\":%d,\"inicio\":%d},"
-		"\"motores\":{\"pwm_izq\":%d,\"pwm_der\":%d,\"drv1\":%u,\"drv2\":%u,\"drv3\":%u,\"drv4\":%u},"
-		"\"sensores\":{\"tof\":[%u,%u,%u,%u,%u,%u],\"f_estado\":[%u,%u,%u,%u,%u,%u]}}",
-		COMMIT, d.tiempo, d.heap, (unsigned)d.bateria, d.wifi, d.evasion, d.ciclo,
-		d.estado, d.estrategia, d.inicio,
-		d.pwm1, d.pwm2, (unsigned)d.drv1, (unsigned)d.drv2, (unsigned)d.drv3, (unsigned)d.drv4,
-		(unsigned)d.ToF1, (unsigned)d.ToF2, (unsigned)d.ToF3, (unsigned)d.ToF4, (unsigned)d.ToF5, (unsigned)d.ToF6,
-		(unsigned)d.estadoToF1, (unsigned)d.estadoToF2, (unsigned)d.estadoToF3, (unsigned)d.estadoToF4, (unsigned)d.estadoToF5, (unsigned)d.estadoToF6
-	);
-
-	if(lon > 0){
-		mq->pub(json, "robot/telemetria", 0, 0);
+	n.estado = me->getEstado();
+	n.estrategia = me->getEstrategia();
+	n.banderas = 0;
+	if(me->getInicio()){
+		n.banderas |= BANDERA_INICIO;
 	}
+	if(me->getEvasion()){
+		n.banderas |= BANDERA_EVASION;
+	}
+	n.ciclo = me->getCicloUs();
+
+	n.pwm[0] = spi->getObj_1();
+	n.pwm[1] = spi->getObj_2();
+	n.spi_fallos = spi->getFallos();
+
+	Stm_t stm = spi->getTelemetria();
+	n.drv[0] = stm.drv_1;
+	n.drv[1] = stm.drv_2;
+	n.drv[2] = stm.drv_3;
+	n.drv[3] = stm.drv_4;
+	n.bateria = stm.bateria;
+	n.bateria_mv = bateriaMv(stm.bateria);
+	n.Tcrt[0] = stm.tcrt_1;
+	n.Tcrt[1] = stm.tcrt_2;
+	n.Tcrt[2] = stm.tcrt_3;
+	n.Tcrt[3] = stm.tcrt_4;
+
+	if(sr != nullptr){
+		SensorTof::TofData tof[NUM_TOF];
+		sr->getDatos(tof);
+		for(int i = 0; i < NUM_TOF; i++){
+			n.ToF[i] = tof[i].distancia;
+			n.estadoToF[i] = (uint8_t)tof[i].estado;
+			n.señalToF[i] = tof[i].señal;
+			n.ambienteToF[i] = tof[i].ambiente;
+		}
+	}
+
+	wf->signalW(&n.wifi);
+	n.tiempo = xTaskGetTickCount() * portTICK_PERIOD_MS;
+	n.heap = (uint32_t)esp_get_free_heap_size();
+	n.seq = ++seq;
+
+	portENTER_CRITICAL(&mux);
+	d = n;
+	portEXIT_CRITICAL(&mux);
+}
+
+void Telemetria::actualizar(){
+	recopilar();
+}
+
+Datos Telemetria::getDatos(){
+	portENTER_CRITICAL(&mux);
+	Datos copia = d;
+	portEXIT_CRITICAL(&mux);
+	return copia;
 }
