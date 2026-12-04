@@ -16,7 +16,7 @@
 <div class="dashboard-wrapper">
 		<form id="configuracion" class="modern-form">
 		<h2>Configuración</h2>
-		<p class="aviso-config">Para guardar cambios, activa STOP. El robot se reinicia al aplicar. Modo predeterminado: Combate (la web se desactiva); selecciona Prueba solo para una prueba deliberada.</p>
+		<p class="aviso-config">Para guardar configuración o perfiles, activa STOP. El robot se reinicia al aplicar configuración. Modo predeterminado: Combate (la web se desactiva); selecciona Prueba solo para una prueba deliberada.</p>
 		
 		<details class="config-group" open>
 			<summary>Motores y Velocidades</summary>
@@ -189,19 +189,23 @@
 
 		
 		<div class="nvs-profile-manager">
-			<label for="nvs-select">💾 Perfiles en Memoria Robot (NVS):</label>
+			<label for="nvs-select">💾 Perfiles en NVS (<span id="perfil-contador">0/8</span>):</label>
 			<div class="nvs-controls">
-				<select id="nvs-select">
-					<option value="">-- Vacío --</option>
-				</select>
-				<button type="button" id="btn-load-nvs" class="btn-secondary">Cargar al Panel</button>
+				<select id="nvs-select"></select>
+				<button type="button" id="btn-load-nvs" class="btn-secondary" disabled>Cargar al Panel</button>
+				<button type="button" id="btn-delete-nvs" class="btn-secondary" disabled>Eliminar</button>
+			</div>
+			<div class="nvs-controls">
+				<input type="text" id="perfil-nombre" maxlength="24" placeholder="Nombre del perfil">
+				<button type="button" id="btn-save-nvs" class="btn-secondary">Guardar perfil</button>
+				<button type="button" id="btn-refresh-nvs" class="btn-secondary">Recargar</button>
 			</div>
 		</div>
 
 		<div class="form-actions">
-			<button type="button" id="btn-export" class="btn-secondary" title="Guardar a PC/Celular">⬇️ Exportar</button>
-			<label for="file-import" class="btn-secondary" title="Cargar desde PC/Celular">⬆️ Importar</label>
-			<input type="file" id="file-import" accept=".json" style="display: none;">
+			<button type="button" id="btn-export" class="btn-secondary" title="Guardar a PC/Celular">⬇️ Exportar perfil</button>
+			<button type="button" id="btn-import" class="btn-secondary" title="Cargar desde PC/Celular">⬆️ Importar perfil</button>
+			<input type="file" id="file-import" style="position:absolute;left:-9999px;width:1px;height:1px;opacity:0;">
 			<button type="submit" id="aplicar">Guardar y Enviar al Robot</button>
 		</div>
 	</form>

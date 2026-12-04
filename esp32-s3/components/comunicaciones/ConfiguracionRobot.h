@@ -1,6 +1,7 @@
 #ifndef CONFIGURACIONROBOT_H
 #define CONFIGURACIONROBOT_H
 
+#include <cstddef>
 #include <cstdint>
 #include "cJSON.h"
 
@@ -26,6 +27,8 @@ enum : uint32_t {
 	CFG_SISTEMA_MONITOR = 1u << 18,
 	CFG_SISTEMA_ESTRATEGIA = 1u << 19,
 };
+
+constexpr uint32_t CFG_MASCARA_PERFIL = ((1u << 20) - 1u) & ~CFG_SISTEMA_MODO;
 
 struct ConfiguracionValores {
 	int normalI = 700;
@@ -67,5 +70,6 @@ struct ConfiguracionResultado {
 ConfiguracionResultado configuracionValidar(cJSON* payload, ConfiguracionSolicitud* salida);
 bool configuracionGuardar(const ConfiguracionSolicitud& solicitud);
 void configuracionPublicarSnapshot(cJSON* raiz);
+bool configuracionSerializarPerfil(const ConfiguracionValores& valores, char* destino, size_t max);
 
 #endif

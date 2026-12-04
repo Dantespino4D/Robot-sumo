@@ -38,6 +38,8 @@ const telemetryState = {
 	}
 };
 
+const profilesState = { capacity: 8, names: [] };
+
 const dato = (valor, sufijo = '') => Number.isFinite(valor) ? `${valor}${sufijo}` : '--';
 const distanciaValida = valor => Number.isFinite(valor) && valor > 0 && valor < 8190;
 
@@ -170,6 +172,12 @@ function manejarAck(d) {
 		mostrarToast('RESUME aplicado.', 'safe');
 	} else if (comando === 'SET_CONFIG') {
 		mostrarToast(d.reboot ? 'Configuración guardada. El robot se reinicia…' : 'Configuración guardada.', 'safe');
+	} else if (comando === 'SAVE_PROFILE') {
+		const btn = document.getElementById('btn-save-nvs');
+		if (btn) btn.disabled = false;
+		mostrarToast('Perfil guardado.', 'safe');
+	} else if (comando === 'DELETE_PROFILE') {
+		mostrarToast('Perfil eliminado.', 'safe');
 	} else {
 		mostrarToast('Orden confirmada.', 'safe');
 	}
@@ -180,8 +188,112 @@ function manejarError(d) {
 	solicitudes.delete(id);
 	const btn = document.getElementById('aplicar');
 	if (btn) btn.disabled = false;
+	const btnSave = document.getElementById('btn-save-nvs');
+	if (btnSave) btnSave.disabled = false;
 	const campo = d.field ? ` [${d.field}]` : '';
 	mostrarToast(`${d.code || 'ERROR'}: ${d.message || 'orden rechazada'}${campo}`, 'warning');
+}
+
+function construirPayloadPerfil() {
+	const config = construirPayload();
+	delete config.sistema.modo;
+	return config;
+}
+
+function perfilSeleccionado() {
+	const select = document.getElementById('nvs-select');
+	return select ? select.value : '';
+}
+
+function actualizarListaPerfiles(d) {
+	const capacidad = Number(d.capacity);
+	if (Number.isFinite(capacidad) && capacidad > 0) {
+		profilesState.capacity = capacidad;
+	}
+	profilesState.names = Array.isArray(d.names) ? d.names.filter(n => typeof n === 'string') : [];
+	const contador = document.getElementById('perfil-contador');
+	if (contador) contador.textContent = `${profilesState.names.length}/${profilesState.capacity}`;
+	const select = document.getElementById('nvs-select');
+	if (select) {
+		const anterior = select.value;
+		select.innerHTML = '';
+		profilesState.names.forEach(nombre => {
+			const opt = document.createElement('option');
+			opt.value = nombre;
+			opt.textContent = nombre;
+			select.appendChild(opt);
+		});
+		if (profilesState.names.includes(anterior)) {
+			select.value = anterior;
+		} else if (profilesState.names.length > 0) {
+			select.value = profilesState.names[0];
+		}
+	}
+	const hay = profilesState.names.length > 0;
+	['btn-load-nvs', 'btn-delete-nvs'].forEach(id => {
+		const btn = document.getElementById(id);
+		if (btn) btn.disabled = !hay;
+	});
+}
+
+function enviarPerfilComando(tipo, nombre, extras) {
+	if (!ws || ws.readyState !== WebSocket.OPEN) {
+		mostrarToast('Sin conexión con el robot.', 'warning');
+		return null;
+	}
+	const request_id = nuevoRequestId();
+	solicitudes.set(request_id, { tipo, ts: Date.now() });
+	const mensaje = { type: tipo, request_id };
+	if (nombre !== undefined && nombre !== null) mensaje.name = nombre;
+	if (extras) Object.assign(mensaje, extras);
+	ws.send(JSON.stringify(mensaje));
+	return request_id;
+}
+
+function aplicarPerfil(d) {
+	if (d.config) aplicarConfigSnapshot(d.config);
+	const input = document.getElementById('perfil-nombre');
+	if (input && typeof d.name === 'string') input.value = d.name;
+	mostrarToast(`Perfil "${d.name || ''}" cargado en el panel. Pulsa Guardar y Enviar para aplicarlo.`, 'accent');
+}
+
+function guardarPerfil() {
+	const input = document.getElementById('perfil-nombre');
+	let nombre = input ? input.value.trim() : '';
+	if (!nombre) nombre = perfilSeleccionado();
+	if (!nombre) {
+		mostrarToast('Escribe o selecciona un nombre de perfil.', 'warning');
+		return;
+	}
+	const id = enviarPerfilComando('SAVE_PROFILE', nombre, { payload: construirPayloadPerfil() });
+	if (id) {
+		const btn = document.getElementById('btn-save-nvs');
+		if (btn) btn.disabled = true;
+		mostrarToast('Guardando perfil…', 'warning');
+	}
+}
+
+function cargarPerfil() {
+	const nombre = perfilSeleccionado();
+	if (!nombre) {
+		mostrarToast('Selecciona un perfil.', 'warning');
+		return;
+	}
+	enviarPerfilComando('LOAD_PROFILE', nombre);
+}
+
+function borrarPerfil() {
+	const nombre = perfilSeleccionado();
+	if (!nombre) {
+		mostrarToast('Selecciona un perfil.', 'warning');
+		return;
+	}
+	if (!confirm(`¿Eliminar el perfil "${nombre}" de la NVS?`)) return;
+	enviarPerfilComando('DELETE_PROFILE', nombre);
+}
+
+function recargarPerfiles() {
+	enviarPerfilComando('LIST_PROFILES');
 }
 
 
@@ -491,6 +603,7 @@ function initWebSocket() {
 		if (btn) btn.disabled = false;
 		actualizarConexion();
 		ws.send(JSON.stringify({ type: 'GET_CONFIG', request_id: nuevoRequestId() }));
+		ws.send(JSON.stringify({ type: 'LIST_PROFILES', request_id: nuevoRequestId() }));
 	};
 
 	ws.onclose = () => {
@@ -509,6 +622,10 @@ function initWebSocket() {
 				aplicarHello(data);
 			} else if (data.type === 'CONFIG_SNAPSHOT') {
 				aplicarConfigSnapshot(data);
+			} else if (data.type === 'PROFILE_LIST') {
+				actualizarListaPerfiles(data);
+			} else if (data.type === 'PROFILE_SNAPSHOT') {
+				aplicarPerfil(data);
 			} else if (data.type === 'ACK') {
 				manejarAck(data);
 			} else if (data.type === 'ERROR') {
@@ -594,26 +711,60 @@ function setupFormUX() {
 		});
 	}
 
+	// PERFILES NVS
+	const btnSaveNvs = document.getElementById('btn-save-nvs');
+	if (btnSaveNvs) btnSaveNvs.addEventListener('click', guardarPerfil);
+
+	const btnDeleteNvs = document.getElementById('btn-delete-nvs');
+	if (btnDeleteNvs) btnDeleteNvs.addEventListener('click', borrarPerfil);
+
+	const btnRefreshNvs = document.getElementById('btn-refresh-nvs');
+	if (btnRefreshNvs) btnRefreshNvs.addEventListener('click', recargarPerfiles);
+
+	const btnLoadNvs = document.getElementById('btn-load-nvs');
+	if (btnLoadNvs) btnLoadNvs.addEventListener('click', cargarPerfil);
+
+	const nvsSelect = document.getElementById('nvs-select');
+	if (nvsSelect) {
+		nvsSelect.addEventListener('change', () => {
+			const input = document.getElementById('perfil-nombre');
+			if (input) input.value = nvsSelect.value;
+		});
+	}
+
 	// EXPORTAR PERFIL
 	const btnExport = document.getElementById('btn-export');
 	if (btnExport) {
 		btnExport.addEventListener('click', () => {
-			const configObj = construirPayload();
-			const dataStr = "data:text/json;charset=utf-8," + encodeURIComponent(JSON.stringify(configObj, null, 2));
+			const input = document.getElementById('perfil-nombre');
+			let nombre = input ? input.value.trim() : '';
+			if (!nombre) nombre = perfilSeleccionado();
+			if (!nombre) nombre = 'perfil_sumo';
+			const sobre = {
+				type: 'perfil_sumo',
+				version: 1,
+				name: nombre,
+				config: construirPayloadPerfil()
+			};
+			const blob = new Blob([JSON.stringify(sobre, null, 2)], { type: 'application/json' });
+			const url = URL.createObjectURL(blob);
 			const downloadAnchorNode = document.createElement('a');
-			downloadAnchorNode.setAttribute("href", dataStr);
-			downloadAnchorNode.setAttribute("download", "perfil_sumo.json");
+			downloadAnchorNode.setAttribute("href", url);
+			downloadAnchorNode.setAttribute("download", `${nombre.replace(/[^a-zA-Z0-9_-]+/g, '_') || 'perfil_sumo'}.json`);
 			document.body.appendChild(downloadAnchorNode);
 			downloadAnchorNode.click();
 			downloadAnchorNode.remove();
+			setTimeout(() => URL.revokeObjectURL(url), 1000);
 			mostrarToast('Perfil exportado.', 'safe');
 		});
 	}
 
-	// IMPORTAR PERFIL A NVS (SILENCIOSO)
+	// IMPORTAR PERFIL A NVS
+	const btnImport = document.getElementById('btn-import');
 	const fileImport = document.getElementById('file-import');
-	const nvsSelect = document.getElementById('nvs-select');
-
+	if (btnImport && fileImport) {
+		btnImport.addEventListener('click', () => fileImport.click());
+	}
 	if (fileImport) {
 		fileImport.addEventListener('change', (event) => {
 			const file = event.target.files[0];
@@ -621,24 +772,30 @@ function setupFormUX() {
 
 			const reader = new FileReader();
 			reader.onload = (e) => {
+				let datos;
 				try {
-					JSON.parse(e.target.result);
-					mostrarToast('Importación y perfiles NVS disponibles en el hito H7.', 'warning');
+					datos = JSON.parse(e.target.result);
 				} catch (err) {
-					console.error("Error parseando JSON", err);
-					alert("Archivo JSON inválido");
+					console.error('Error parseando JSON', err);
+					alert('Archivo JSON inválido');
+					return;
 				}
+				const esSobre = datos && datos.type === 'perfil_sumo' && datos.config && typeof datos.config === 'object';
+				const config = esSobre ? datos.config : datos;
+				if (!config || typeof config !== 'object' || Array.isArray(config)) {
+					alert('El archivo no contiene una configuración válida.');
+					return;
+				}
+				let nombre = esSobre && typeof datos.name === 'string' ? datos.name.trim() : '';
+				if (!nombre) {
+					nombre = file.name.replace(/\.json$/i, '').replace(/[^a-zA-Z0-9 _-]+/g, '_').slice(0, 24).trim() || 'perfil_importado';
+				}
+				if (!confirm(`¿Guardar el perfil "${nombre}" en la NVS del robot?`)) return;
+				const id = enviarPerfilComando('SAVE_PROFILE', nombre, { payload: config });
+				if (id) mostrarToast('Importando perfil…', 'warning');
 			};
 			reader.readAsText(file);
 			fileImport.value = "";
-		});
-	}
-
-	// CARGAR PERFIL NVS AL FORMULARIO
-	const btnLoadNvs = document.getElementById('btn-load-nvs');
-	if (btnLoadNvs && nvsSelect) {
-		btnLoadNvs.addEventListener('click', () => {
-			mostrarToast('La carga de perfiles NVS estará disponible en el hito H7.', 'warning');
 		});
 	}
 }

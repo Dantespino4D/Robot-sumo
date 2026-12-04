@@ -13,15 +13,32 @@
 #include "MaquinaEstados.h"
 #include "Wifi.h"
 #include "ConfiguracionRobot.h"
+#include "GestorPerfiles.h"
 
 constexpr int WEB_COLA_COMANDOS = 4;
 constexpr int WEB_COLA_CONFIG = 1;
+constexpr int WEB_COLA_PERFILES = 2;
 constexpr int WEB_COMANDO_MAX = 1024;
 
 struct ComandoEntrante {
 	int fd = -1;
 	uint16_t largo = 0;
 	char texto[WEB_COMANDO_MAX + 1] = {0};
+};
+
+enum : uint8_t {
+	PERFIL_LISTAR = 1,
+	PERFIL_GUARDAR = 2,
+	PERFIL_CARGAR = 3,
+	PERFIL_BORRAR = 4,
+};
+
+struct SolicitudPerfil {
+	int fd = -1;
+	char requestId[32] = {0};
+	uint8_t tipo = 0;
+	char nombre[GestorPerfiles::NOMBRE_MAX + 1] = {0};
+	char json[GestorPerfiles::JSON_MAX] = {0};
 };
 
 class ServidorWeb{
@@ -48,17 +65,29 @@ class ServidorWeb{
 		TaskHandle_t tareaConfig = nullptr;
 		StaticTask_t tcbTareaComandos;
 		StaticTask_t tcbTareaConfig;
-		StackType_t stackComandos[4096];
-		StackType_t stackConfig[3072];
+		StackType_t stackComandos[8192];
+		StackType_t stackConfig[4096];
+
+		GestorPerfiles perfiles;
+		QueueHandle_t colaPerfiles = nullptr;
+		StaticQueue_t tcbColaPerfiles;
+		uint8_t storageColaPerfiles[WEB_COLA_PERFILES * sizeof(SolicitudPerfil)];
+		TaskHandle_t tareaPerfiles = nullptr;
+		StaticTask_t tcbTareaPerfiles;
+		StackType_t stackPerfiles[12288];
 
 		static esp_err_t manejadorHttp(httpd_req_t* req);
 		static esp_err_t manejadorWs(httpd_req_t* req);
 		static void tareaComandosFn(void* arg);
 		static void tareaConfigFn(void* arg);
+		static void tareaPerfilesFn(void* arg);
 		bool agregarCliente(int fd);
 		void quitarCliente(int fd);
 		bool encolarComando(int fd, const uint8_t* datos, size_t largo);
+		bool encolarPerfil(const SolicitudPerfil& solicitud);
 		void procesarComando(const ComandoEntrante& cmd);
+		void enviarListaPerfiles(int fd, const char* requestId);
+		void enviarPerfil(int fd, const char* requestId, const char* nombre, const char* json);
 		void enviar(cJSON* raiz, int fd);
 		void enviarHello(int fd);
 		void enviarConfig(int fd, const char* requestId = nullptr);

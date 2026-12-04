@@ -145,6 +145,57 @@ void ServidorWeb::enviarError(int fd, const char* requestId, const char* comando
 	enviar(raiz, fd);
 }
 
+static void limpiarNombre(const char* origen, char* destino, size_t max){
+	if(destino == nullptr || max == 0){
+		return;
+	}
+	destino[0] = '\0';
+	if(origen == nullptr){
+		return;
+	}
+	while(*origen == ' ' || *origen == '\t'){
+		origen++;
+	}
+	size_t largo = strlen(origen);
+	while(largo > 0 && (origen[largo - 1] == ' ' || origen[largo - 1] == '\t')){
+		largo--;
+	}
+	if(largo >= max){
+		largo = max - 1;
+	}
+	memcpy(destino, origen, largo);
+	destino[largo] = '\0';
+}
+
+static bool leerNombre(cJSON* raiz, char* destino, size_t max){
+	cJSON* item = cJSON_GetObjectItemCaseSensitive(raiz, "name");
+	if(!cJSON_IsString(item) || item->valuestring == nullptr){
+		return false;
+	}
+	limpiarNombre(item->valuestring, destino, max);
+	return destino[0] != '\0';
+}
+
+static const char* codigoPerfil(ResultadoPerfil resultado){
+	switch(resultado){
+		case ResultadoPerfil::OK: return "OK";
+		case ResultadoPerfil::NOMBRE_INVALIDO: return "NOMBRE_INVALIDO";
+		case ResultadoPerfil::EXISTE: return "PERFIL_EXISTE";
+		case ResultadoPerfil::LLENOS: return "PERFILES_LLENOS";
+		case ResultadoPerfil::NO_EXISTE: return "PERFIL_NO_EXISTE";
+		case ResultadoPerfil::NVS_ERROR: return "NVS_FALLO";
+		case ResultadoPerfil::JSON_GRANDE: return "JSON_GRANDE";
+	}
+	return "NVS_FALLO";
+}
+
+bool ServidorWeb::encolarPerfil(const SolicitudPerfil& solicitud){
+	if(colaPerfiles == nullptr){
+		return false;
+	}
+	return xQueueSend(colaPerfiles, &solicitud, 0) == pdTRUE;
+}
+
 void ServidorWeb::procesarComando(const ComandoEntrante& cmd){
 	cJSON* raiz = cJSON_Parse(cmd.texto);
 	if(raiz == nullptr){
@@ -194,6 +245,77 @@ void ServidorWeb::procesarComando(const ComandoEntrante& cmd){
 		}else if(colaConfig == nullptr || xQueueSend(colaConfig, &solicitud, 0) != pdTRUE){
 			enviarError(cmd.fd, requestId, comando, "OCUPADO", "", "ya hay una configuracion pendiente");
 		}
+	}else if(strcmp(comando, "LIST_PROFILES") == 0){
+		SolicitudPerfil solicitud;
+		solicitud.fd = cmd.fd;
+		snprintf(solicitud.requestId, sizeof(solicitud.requestId), "%s", requestId);
+		solicitud.tipo = PERFIL_LISTAR;
+		if(!encolarPerfil(solicitud)){
+			enviarError(cmd.fd, requestId, comando, "OCUPADO", "", "cola de perfiles llena");
+		}
+	}else if(strcmp(comando, "SAVE_PROFILE") == 0){
+		if(me == nullptr || !me->getEstop()){
+			enviarError(cmd.fd, requestId, comando, "ROBOT_ACTIVO", "", "activa STOP antes de guardar");
+			cJSON_Delete(raiz);
+			return;
+		}
+		char nombre[GestorPerfiles::NOMBRE_MAX + 1];
+		if(!leerNombre(raiz, nombre, sizeof(nombre))){
+			enviarError(cmd.fd, requestId, comando, "NOMBRE_INVALIDO", "name", "nombre vacio");
+		}else{
+			cJSON* payload = cJSON_GetObjectItemCaseSensitive(raiz, "payload");
+			ConfiguracionSolicitud configuracion;
+			ConfiguracionResultado resultado = configuracionValidar(payload, &configuracion);
+			if(!resultado.ok){
+				enviarError(cmd.fd, requestId, comando, resultado.codigo, resultado.campo, resultado.mensaje);
+			}else if((configuracion.mascara & CFG_MASCARA_PERFIL) != CFG_MASCARA_PERFIL){
+				enviarError(cmd.fd, requestId, comando, "PERFIL_INCOMPLETO", "payload", "faltan campos de configuracion");
+			}else{
+				SolicitudPerfil solicitud;
+				solicitud.fd = cmd.fd;
+				snprintf(solicitud.requestId, sizeof(solicitud.requestId), "%s", requestId);
+				solicitud.tipo = PERFIL_GUARDAR;
+				memcpy(solicitud.nombre, nombre, sizeof(nombre));
+				if(!configuracionSerializarPerfil(configuracion.valores, solicitud.json, sizeof(solicitud.json))){
+					enviarError(cmd.fd, requestId, comando, "JSON_GRANDE", "", "perfil demasiado grande");
+				}else if(!encolarPerfil(solicitud)){
+					enviarError(cmd.fd, requestId, comando, "OCUPADO", "", "cola de perfiles llena");
+				}
+			}
+		}
+	}else if(strcmp(comando, "LOAD_PROFILE") == 0){
+		char nombre[GestorPerfiles::NOMBRE_MAX + 1];
+		if(!leerNombre(raiz, nombre, sizeof(nombre))){
+			enviarError(cmd.fd, requestId, comando, "NOMBRE_INVALIDO", "name", "nombre vacio");
+		}else{
+			SolicitudPerfil solicitud;
+			solicitud.fd = cmd.fd;
+			snprintf(solicitud.requestId, sizeof(solicitud.requestId), "%s", requestId);
+			solicitud.tipo = PERFIL_CARGAR;
+			memcpy(solicitud.nombre, nombre, sizeof(nombre));
+			if(!encolarPerfil(solicitud)){
+				enviarError(cmd.fd, requestId, comando, "OCUPADO", "", "cola de perfiles llena");
+			}
+		}
+	}else if(strcmp(comando, "DELETE_PROFILE") == 0){
+		if(me == nullptr || !me->getEstop()){
+			enviarError(cmd.fd, requestId, comando, "ROBOT_ACTIVO", "", "activa STOP antes de borrar");
+			cJSON_Delete(raiz);
+			return;
+		}
+		char nombre[GestorPerfiles::NOMBRE_MAX + 1];
+		if(!leerNombre(raiz, nombre, sizeof(nombre))){
+			enviarError(cmd.fd, requestId, comando, "NOMBRE_INVALIDO", "name", "nombre vacio");
+		}else{
+			SolicitudPerfil solicitud;
+			solicitud.fd = cmd.fd;
+			snprintf(solicitud.requestId, sizeof(solicitud.requestId), "%s", requestId);
+			solicitud.tipo = PERFIL_BORRAR;
+			memcpy(solicitud.nombre, nombre, sizeof(nombre));
+			if(!encolarPerfil(solicitud)){
+				enviarError(cmd.fd, requestId, comando, "OCUPADO", "", "cola de perfiles llena");
+			}
+		}
 	}else{
 		enviarError(cmd.fd, requestId, comando, "COMANDO_DESCONOCIDO", "type", "orden no reconocida");
 	}
@@ -225,6 +347,83 @@ void ServidorWeb::tareaConfigFn(void* arg){
 			self->enviarError(solicitud.fd, solicitud.requestId, "SET_CONFIG", "NVS_FALLO", "", "no se pudo persistir");
 		}
 	}
+}
+
+void ServidorWeb::tareaPerfilesFn(void* arg){
+	ServidorWeb* self = (ServidorWeb*)arg;
+	SolicitudPerfil solicitud;
+	while(true){
+		if(xQueueReceive(self->colaPerfiles, &solicitud, portMAX_DELAY) != pdTRUE){
+			continue;
+		}
+		if(solicitud.tipo == PERFIL_LISTAR){
+			self->enviarListaPerfiles(solicitud.fd, solicitud.requestId);
+		}else if(solicitud.tipo == PERFIL_GUARDAR){
+			ResultadoPerfil resultado = self->perfiles.guardar(solicitud.nombre, solicitud.json);
+			if(resultado == ResultadoPerfil::OK){
+				self->enviarAck(solicitud.fd, solicitud.requestId, "SAVE_PROFILE", "PERFIL_GUARDADO", false);
+				self->enviarListaPerfiles(solicitud.fd, solicitud.requestId);
+			}else{
+				self->enviarError(solicitud.fd, solicitud.requestId, "SAVE_PROFILE", codigoPerfil(resultado), "", "no se pudo guardar el perfil");
+			}
+		}else if(solicitud.tipo == PERFIL_CARGAR){
+			char json[GestorPerfiles::JSON_MAX];
+			ResultadoPerfil resultado = self->perfiles.cargar(solicitud.nombre, json, sizeof(json));
+			if(resultado == ResultadoPerfil::OK){
+				self->enviarPerfil(solicitud.fd, solicitud.requestId, solicitud.nombre, json);
+			}else{
+				self->enviarError(solicitud.fd, solicitud.requestId, "LOAD_PROFILE", codigoPerfil(resultado), "", "no se pudo cargar el perfil");
+			}
+		}else if(solicitud.tipo == PERFIL_BORRAR){
+			ResultadoPerfil resultado = self->perfiles.borrar(solicitud.nombre);
+			if(resultado == ResultadoPerfil::OK){
+				self->enviarAck(solicitud.fd, solicitud.requestId, "DELETE_PROFILE", "PERFIL_ELIMINADO", false);
+				self->enviarListaPerfiles(solicitud.fd, solicitud.requestId);
+			}else{
+				self->enviarError(solicitud.fd, solicitud.requestId, "DELETE_PROFILE", codigoPerfil(resultado), "", "no se pudo borrar el perfil");
+			}
+		}
+	}
+}
+
+void ServidorWeb::enviarListaPerfiles(int fd, const char* requestId){
+	char nombres[GestorPerfiles::MAX][GestorPerfiles::NOMBRE_MAX + 1];
+	int cantidad = perfiles.listar(nombres, GestorPerfiles::MAX);
+	cJSON* raiz = cJSON_CreateObject();
+	if(raiz == nullptr){
+		return;
+	}
+	cJSON_AddStringToObject(raiz, "type", "PROFILE_LIST");
+	if(requestId != nullptr && requestId[0] != '\0'){
+		cJSON_AddStringToObject(raiz, "request_id", requestId);
+	}
+	cJSON_AddNumberToObject(raiz, "capacity", perfiles.capacidad());
+	cJSON_AddNumberToObject(raiz, "count", cantidad);
+	cJSON* lista = cJSON_AddArrayToObject(raiz, "names");
+	for(int i = 0; i < cantidad; i++){
+		cJSON_AddItemToArray(lista, cJSON_CreateString(nombres[i]));
+	}
+	enviar(raiz, fd);
+}
+
+void ServidorWeb::enviarPerfil(int fd, const char* requestId, const char* nombre, const char* json){
+	cJSON* config = cJSON_Parse(json);
+	if(config == nullptr){
+		enviarError(fd, requestId, "LOAD_PROFILE", "NVS_FALLO", "", "perfil corrupto");
+		return;
+	}
+	cJSON* raiz = cJSON_CreateObject();
+	if(raiz == nullptr){
+		cJSON_Delete(config);
+		return;
+	}
+	cJSON_AddStringToObject(raiz, "type", "PROFILE_SNAPSHOT");
+	if(requestId != nullptr && requestId[0] != '\0'){
+		cJSON_AddStringToObject(raiz, "request_id", requestId);
+	}
+	cJSON_AddStringToObject(raiz, "name", nombre);
+	cJSON_AddItemToObject(raiz, "config", config);
+	enviar(raiz, fd);
 }
 
 void ServidorWeb::enviar(cJSON* raiz, int fd){
@@ -311,14 +510,19 @@ void ServidorWeb::begin(){
 		return;
 	}
 	muxEnvio = xSemaphoreCreateMutex();
+	if(!perfiles.begin()){
+		ESP_LOGE(TAG, "no se pudo cargar el indice de perfiles");
+	}
 
 	colaComandos = xQueueCreateStatic(WEB_COLA_COMANDOS, sizeof(ComandoEntrante), storageColaComandos, &tcbColaComandos);
 	colaConfig = xQueueCreateStatic(WEB_COLA_CONFIG, sizeof(ConfiguracionSolicitud), storageColaConfig, &tcbColaConfig);
-	if(colaComandos == nullptr || colaConfig == nullptr){
+	colaPerfiles = xQueueCreateStatic(WEB_COLA_PERFILES, sizeof(SolicitudPerfil), storageColaPerfiles, &tcbColaPerfiles);
+	if(colaComandos == nullptr || colaConfig == nullptr || colaPerfiles == nullptr){
 		ESP_LOGE(TAG, "no se pudieron crear las colas de comandos");
 	}else{
 		tareaComandos = xTaskCreateStaticPinnedToCore(ServidorWeb::tareaComandosFn, "comandosWeb", sizeof(stackComandos), this, 3, stackComandos, &tcbTareaComandos, 0);
 		tareaConfig = xTaskCreateStaticPinnedToCore(ServidorWeb::tareaConfigFn, "configWeb", sizeof(stackConfig), this, 1, stackConfig, &tcbTareaConfig, 0);
+		tareaPerfiles = xTaskCreateStaticPinnedToCore(ServidorWeb::tareaPerfilesFn, "perfilesWeb", sizeof(stackPerfiles), this, 1, stackPerfiles, &tcbTareaPerfiles, 0);
 	}
 
 	httpd_uri_t raiz = {};

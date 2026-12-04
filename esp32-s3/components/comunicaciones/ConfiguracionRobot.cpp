@@ -2,6 +2,7 @@
 #include "Nvs.h"
 #include "configuracion.h"
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 static ConfiguracionResultado fallo(const char* codigo, const char* campo, const char* mensaje){
@@ -273,6 +274,50 @@ static void agregarMotor(cJSON* motores, const char* nombre, int izq, int der){
 	cJSON* grupo = cJSON_AddObjectToObject(motores, nombre);
 	cJSON_AddNumberToObject(grupo, "izq", izq);
 	cJSON_AddNumberToObject(grupo, "der", der);
+}
+
+bool configuracionSerializarPerfil(const ConfiguracionValores& v, char* destino, size_t max){
+	if(destino == nullptr || max == 0){
+		return false;
+	}
+	cJSON* raiz = cJSON_CreateObject();
+	if(raiz == nullptr){
+		return false;
+	}
+	cJSON* motores = cJSON_AddObjectToObject(raiz, "motores");
+	agregarMotor(motores, "normal", v.normalI, v.normalD);
+	agregarMotor(motores, "ataque", v.ataqueI, v.ataqueD);
+	agregarMotor(motores, "pronunciado", v.pronI, v.pronD);
+	agregarMotor(motores, "maximo", v.maxI, v.maxD);
+	agregarMotor(motores, "giro", v.giroI, v.giroD);
+
+	cJSON* tiempos = cJSON_AddObjectToObject(raiz, "tiempos");
+	cJSON_AddNumberToObject(tiempos, "tof_corto_plazo", v.tiempoCorto);
+	cJSON_AddNumberToObject(tiempos, "tof_largo_plazo", v.tiempoLargo);
+	cJSON_AddNumberToObject(tiempos, "retroceso", v.tiempoRetro);
+	cJSON_AddNumberToObject(tiempos, "recta_star", v.tiempoRecta);
+	cJSON_AddNumberToObject(tiempos, "giro_star", v.tiempoGiro);
+
+	cJSON* sensores = cJSON_AddObjectToObject(raiz, "sensores");
+	cJSON_AddNumberToObject(sensores, "dist_max_mm", v.distMax);
+	cJSON_AddNumberToObject(sensores, "umbral_color", v.umbral);
+
+	cJSON* sistema = cJSON_AddObjectToObject(raiz, "sistema");
+	cJSON_AddNumberToObject(sistema, "monitor", v.monitor);
+	cJSON_AddNumberToObject(sistema, "estrategia", v.estrategia);
+
+	char* texto = cJSON_PrintUnformatted(raiz);
+	cJSON_Delete(raiz);
+	if(texto == nullptr){
+		return false;
+	}
+	size_t largo = strlen(texto);
+	bool ok = largo < max;
+	if(ok){
+		memcpy(destino, texto, largo + 1);
+	}
+	free(texto);
+	return ok;
 }
 
 void configuracionPublicarSnapshot(cJSON* raiz){

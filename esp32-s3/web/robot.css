@@ -872,9 +872,15 @@ input[type="range"]::-webkit-slider-thumb:hover {
 .nvs-controls {
   display: flex;
   gap: 10px;
+  flex-wrap: wrap;
 }
 
-.nvs-controls select {
+.nvs-controls + .nvs-controls {
+  margin-top: 8px;
+}
+
+.nvs-controls select,
+.nvs-controls input[type="text"] {
   flex: 2;
   background-color: #111226;
   color: #fff;
